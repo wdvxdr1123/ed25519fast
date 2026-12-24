@@ -601,8 +601,7 @@ func decompressPairAR(A, R *Point, pubBytes, sigRBytes []byte) bool {
 func isIdentity4x(p *field.Fe4x) bool {
 	var X, Y, Z, T field.Element
 	p.Unpack4(&X, &Y, &Z, &T)
-	var zero field.Element
-	return X.Equal(&zero) == 1 && Y.Equal(&Z) == 1
+	return X.IsZeroPublic() && Y.EqualPublic(&Z)
 }
 
 // VerifySignatureFast verifies [S]B - [k]A == R (with R canonical) using

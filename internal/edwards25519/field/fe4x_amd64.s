@@ -115,6 +115,45 @@ label:
 	VPMULUDQ Y13, Y14, Y15; VPADDQ Y15, Y3, Y3; \
 	VPMULUDQ Y5, Y14, Y15;  VPADDQ Y15, Y4, Y4
 
+// MUL5X5_SUM: computes 5x5 product mod (t^5 - 19) of A=(Y5..Y9) with
+// B_s = B_e + B_o computed on-the-fly from (DX), eliminating 5 stack stores + 5 reloads.
+#define MUL5X5_SUM \
+	VMOVDQU  ·fe4xConsts+0(SB), Y15; \
+	VPMULUDQ Y15, Y6, Y10; \
+	VPMULUDQ Y15, Y7, Y11; \
+	VPMULUDQ Y15, Y8, Y12; \
+	VPMULUDQ Y15, Y9, Y13; \
+	VMOVDQU  0(DX), Y14;   VPADDQ 32(DX), Y14, Y14; \
+	VPMULUDQ Y5, Y14, Y0; \
+	VPMULUDQ Y6, Y14, Y1; \
+	VPMULUDQ Y7, Y14, Y2; \
+	VPMULUDQ Y8, Y14, Y3; \
+	VPMULUDQ Y9, Y14, Y4; \
+	VMOVDQU  64(DX), Y14;  VPADDQ 96(DX), Y14, Y14; \
+	VPMULUDQ Y13, Y14, Y15; VPADDQ Y15, Y0, Y0; \
+	VPMULUDQ Y5, Y14, Y15;  VPADDQ Y15, Y1, Y1; \
+	VPMULUDQ Y6, Y14, Y15;  VPADDQ Y15, Y2, Y2; \
+	VPMULUDQ Y7, Y14, Y15;  VPADDQ Y15, Y3, Y3; \
+	VPMULUDQ Y8, Y14, Y15;  VPADDQ Y15, Y4, Y4; \
+	VMOVDQU  128(DX), Y14; VPADDQ 160(DX), Y14, Y14; \
+	VPMULUDQ Y12, Y14, Y15; VPADDQ Y15, Y0, Y0; \
+	VPMULUDQ Y13, Y14, Y15; VPADDQ Y15, Y1, Y1; \
+	VPMULUDQ Y5, Y14, Y15;  VPADDQ Y15, Y2, Y2; \
+	VPMULUDQ Y6, Y14, Y15;  VPADDQ Y15, Y3, Y3; \
+	VPMULUDQ Y7, Y14, Y15;  VPADDQ Y15, Y4, Y4; \
+	VMOVDQU  192(DX), Y14; VPADDQ 224(DX), Y14, Y14; \
+	VPMULUDQ Y11, Y14, Y15; VPADDQ Y15, Y0, Y0; \
+	VPMULUDQ Y12, Y14, Y15; VPADDQ Y15, Y1, Y1; \
+	VPMULUDQ Y13, Y14, Y15; VPADDQ Y15, Y2, Y2; \
+	VPMULUDQ Y5, Y14, Y15;  VPADDQ Y15, Y3, Y3; \
+	VPMULUDQ Y6, Y14, Y15;  VPADDQ Y15, Y4, Y4; \
+	VMOVDQU  256(DX), Y14; VPADDQ 288(DX), Y14, Y14; \
+	VPMULUDQ Y10, Y14, Y15; VPADDQ Y15, Y0, Y0; \
+	VPMULUDQ Y11, Y14, Y15; VPADDQ Y15, Y1, Y1; \
+	VPMULUDQ Y12, Y14, Y15; VPADDQ Y15, Y2, Y2; \
+	VPMULUDQ Y13, Y14, Y15; VPADDQ Y15, Y3, Y3; \
+	VPMULUDQ Y5, Y14, Y15;  VPADDQ Y15, Y4, Y4
+
 // SQR5: computes 5-limb squaring mod (t^5 - 19) of A=(Y5..Y9) into Y0..Y4 (15 VPMULUDQ).
 // Doubles 64-bit products for 38* terms so inputs can safely be uncarried sums of 2 elements.
 #define SQR5 \
@@ -157,13 +196,13 @@ label:
 	VPSRLQ $25, Y2, Y14; VPAND Y11, Y2, Y2; VPADDQ Y14, Y8, Y8; \
 	VPSRLQ $25, Y3, Y15; VPAND Y11, Y3, Y3; VPADDQ Y15, Y9, Y9; \
 	VPSRLQ $25, Y4, Y12; VPAND Y11, Y4, Y4; \
-	VPSLLQ $4, Y12, Y13; VPSLLQ $1, Y12, Y14; VPADDQ Y12, Y13, Y13; VPADDQ Y14, Y13, Y13; VPADDQ Y13, Y5, Y5; \
-	/* Pass 2a: even -> odd (final: even < 2^26, odd < 2^25 + 2^17) */ \
-	VPSRLQ $26, Y5, Y12; VPAND Y10, Y5, Y5; VPADDQ Y12, Y0, Y0; \
+	VPMULUDQ ·fe4xConsts+0(SB), Y12, Y13; VPADDQ Y13, Y5, Y5; \
+	/* Pass 2a: even -> odd (Y6..Y9 first to overlap 19*c9 -> Y5 latency) */ \
 	VPSRLQ $26, Y6, Y13; VPAND Y10, Y6, Y6; VPADDQ Y13, Y1, Y1; \
 	VPSRLQ $26, Y7, Y14; VPAND Y10, Y7, Y7; VPADDQ Y14, Y2, Y2; \
 	VPSRLQ $26, Y8, Y15; VPAND Y10, Y8, Y8; VPADDQ Y15, Y3, Y3; \
-	VPSRLQ $26, Y9, Y12; VPAND Y10, Y9, Y9; VPADDQ Y12, Y4, Y4
+	VPSRLQ $26, Y9, Y12; VPAND Y10, Y9, Y9; VPADDQ Y12, Y4, Y4; \
+	VPSRLQ $26, Y5, Y13; VPAND Y10, Y5, Y5; VPADDQ Y13, Y0, Y0
 
 // CARRY_1PASS_MEM(ptr): single carry pass on Fe4x at ptr (for sums/diffs up to ~5*2^26).
 #define CARRY_1PASS_MEM(ptr) \
@@ -184,7 +223,7 @@ label:
 	VPSRLQ $25, Y2, Y14; VPAND Y11, Y2, Y2; VPADDQ Y14, Y8, Y8; \
 	VPSRLQ $25, Y3, Y15; VPAND Y11, Y3, Y3; VPADDQ Y15, Y9, Y9; \
 	VPSRLQ $25, Y4, Y12; VPAND Y11, Y4, Y4; \
-	VPSLLQ $4, Y12, Y13; VPSLLQ $1, Y12, Y14; VPADDQ Y12, Y13, Y13; VPADDQ Y14, Y13, Y13; VPADDQ Y13, Y5, Y5; \
+	VPMULUDQ ·fe4xConsts+0(SB), Y12, Y13; VPADDQ Y13, Y5, Y5; \
 	VMOVDQU Y5, 0(ptr);   VMOVDQU Y0, 32(ptr); \
 	VMOVDQU Y6, 64(ptr);  VMOVDQU Y1, 96(ptr); \
 	VMOVDQU Y7, 128(ptr); VMOVDQU Y2, 160(ptr); \
@@ -221,19 +260,13 @@ TEXT ·feMul4x_sub(SB), NOSPLIT|NOFRAME, $0
 	VMOVDQU Y3, 256(R8)
 	VMOVDQU Y4, 288(R8)
 
-	// 3. B_s = B_e + B_o -> 320(R8)..448(R8), A_s = A_e + A_o in Y5..Y9
-	VMOVDQU 0(DX), Y0;   VPADDQ 32(DX), Y0, Y0;  VMOVDQU Y0, 320(R8)
-	VMOVDQU 64(DX), Y1;  VPADDQ 96(DX), Y1, Y1;  VMOVDQU Y1, 352(R8)
-	VMOVDQU 128(DX), Y2; VPADDQ 160(DX), Y2, Y2; VMOVDQU Y2, 384(R8)
-	VMOVDQU 192(DX), Y3; VPADDQ 224(DX), Y3, Y3; VMOVDQU Y3, 416(R8)
-	VMOVDQU 256(DX), Y4; VPADDQ 288(DX), Y4, Y4; VMOVDQU Y4, 448(R8)
-
+	// 3. M = (A_e + A_o) * (B_e + B_o), computing B_s on-the-fly in MUL5X5_SUM!
 	VPADDQ 0(SI), Y5, Y5
 	VPADDQ 64(SI), Y6, Y6
 	VPADDQ 128(SI), Y7, Y7
 	VPADDQ 192(SI), Y8, Y8
 	VPADDQ 256(SI), Y9, Y9
-	MUL5X5(320(R8), 352(R8), 384(R8), 416(R8), 448(R8))
+	MUL5X5_SUM
 
 	// 4. Recombine:
 	// O_k = M_k - P_k - Q_k in Y0..Y4
@@ -343,35 +376,38 @@ TEXT feSqr4x_sub<>(SB), NOSPLIT|NOFRAME, $0
 	RET
 
 // func feMul4xAVX2(out, a, b *Fe4x)
-TEXT ·feMul4xAVX2(SB), NOSPLIT, $496-24
-	FE4X_MXCSR_GUARD(480(SP), feMul4x_flagged)
+TEXT ·feMul4xAVX2(SB), NOSPLIT, $528-24
+	FE4X_MXCSR_GUARD(512(SP), feMul4x_flagged)
 	MOVQ out+0(FP), DI
 	MOVQ a+8(FP), SI
 	MOVQ b+16(FP), DX
-	LEAQ 0(SP), R8
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
 	CALL ·feMul4x_sub(SB)
 	VZEROUPPER
 	RET
 
 // func feSqr4xAVX2(out, a *Fe4x)
-TEXT ·feSqr4xAVX2(SB), NOSPLIT, $336-16
-	FE4X_MXCSR_GUARD(320(SP), feSqr4x_flagged)
+TEXT ·feSqr4xAVX2(SB), NOSPLIT, $368-16
+	FE4X_MXCSR_GUARD(352(SP), feSqr4x_flagged)
 	MOVQ out+0(FP), DI
 	MOVQ a+8(FP), SI
-	LEAQ 0(SP), R8
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
 	CALL feSqr4x_sub<>(SB)
 	VZEROUPPER
 	RET
 
 // func feSqrN4xAVX2(out, a *Fe4x, n int)
-TEXT ·feSqrN4xAVX2(SB), NOSPLIT, $336-24
-	FE4X_MXCSR_GUARD(320(SP), feSqrN4x_flagged)
+TEXT ·feSqrN4xAVX2(SB), NOSPLIT, $368-24
+	FE4X_MXCSR_GUARD(352(SP), feSqrN4x_flagged)
 	MOVQ out+0(FP), DI
 	MOVQ a+8(FP), SI
 	MOVQ n+16(FP), CX
 	CMPQ CX, $0
 	JLE  feSqrN4x_done
-	LEAQ 0(SP), R8
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
 	CALL feSqr4x_sub<>(SB)
 	MOVQ DI, SI
 	DECQ CX
@@ -485,7 +521,7 @@ TEXT ·feSub4xAVX2(SB), NOSPLIT, $0-24
 	VPSRLQ $25, Y2, Y14; VPAND Y11, Y2, Y2; VPADDQ Y14, Y8, Y8; \
 	VPSRLQ $25, Y3, Y15; VPAND Y11, Y3, Y3; VPADDQ Y15, Y9, Y9; \
 	VPSRLQ $25, Y4, Y12; VPAND Y11, Y4, Y4; \
-	VPSLLQ $4, Y12, Y13; VPSLLQ $1, Y12, Y14; VPADDQ Y12, Y13, Y13; VPADDQ Y14, Y13, Y13; VPADDQ Y13, Y5, Y5; \
+	VPMULUDQ ·fe4xConsts+0(SB), Y12, Y13; VPADDQ Y13, Y5, Y5; \
 	VPERMQ $0x24, Y5, Y12; VPERMQ $0x7b, Y5, Y13; VMOVDQU Y12, 0(dst1);   VMOVDQU Y13, 0(dst2); \
 	VPERMQ $0x24, Y0, Y14; VPERMQ $0x7b, Y0, Y15; VMOVDQU Y14, 32(dst1);  VMOVDQU Y15, 32(dst2); \
 	VPERMQ $0x24, Y6, Y12; VPERMQ $0x7b, Y6, Y13; VMOVDQU Y12, 64(dst1);  VMOVDQU Y13, 64(dst2); \
@@ -505,16 +541,17 @@ TEXT ·feSub4xAVX2(SB), NOSPLIT, $0-24
 //   1120(SP):          mxcsr slot
 //
 // func pointDoubleN4xAVX2(p *Fe4x, n int)
-TEXT ·pointDoubleN4xAVX2(SB), $1136-16
-	FE4X_MXCSR_GUARD(1120(SP), pdbl_flagged)
+TEXT ·pointDoubleN4xAVX2(SB), $1168-16
+	FE4X_MXCSR_GUARD(1152(SP), pdbl_flagged)
 	MOVQ p+0(FP), R11
 	MOVQ n+8(FP), CX
 	CMPQ CX, $0
 	JLE  pdbl_done
 
-	LEAQ 0(SP), R8
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
 
 pdbl_loop:
 	// Pre-Round 1: tmp1[k] = (X, Y, Z, X+Y) using 1-cycle in-lane VPSHUFD + 1 VPERMQ
@@ -556,16 +593,22 @@ pdbl_loop:
 	VPBLENDD   $0xc0, Y6, Y7, Y7; \
 	VMOVDQU    Y7, off(R9)
 
-	DBL_MIX(0,   ·fe4xConsts+96(SB),  ·fe4xConsts+192(SB))
-	DBL_MIX(32,  ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(64,  ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(96,  ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(128, ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(160, ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(192, ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(224, ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(256, ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(288, ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
+	VMOVDQU ·fe4xConsts+96(SB),  Y8
+	VMOVDQU ·fe4xConsts+128(SB), Y9
+	VMOVDQU ·fe4xConsts+160(SB), Y10
+	VMOVDQU ·fe4xConsts+192(SB), Y11
+	VMOVDQU ·fe4xConsts+224(SB), Y12
+	VMOVDQU ·fe4xConsts+256(SB), Y13
+	DBL_MIX(0,   Y8,  Y11)
+	DBL_MIX(32,  Y10, Y13)
+	DBL_MIX(64,  Y9,  Y12)
+	DBL_MIX(96,  Y10, Y13)
+	DBL_MIX(128, Y9,  Y12)
+	DBL_MIX(160, Y10, Y13)
+	DBL_MIX(192, Y9,  Y12)
+	DBL_MIX(224, Y10, Y13)
+	DBL_MIX(256, Y9,  Y12)
+	DBL_MIX(288, Y10, Y13)
 
 	// Fused carry + permute into F1 (R9) and F2 (R10)
 	CARRY_AND_PERM(R9, R9, R10)
@@ -587,12 +630,13 @@ pdbl_done:
 // Uses 1-cycle in-lane VPSHUFD $0x4e instead of 3-cycle VPERMQ in both ADD_PRE1 and ADD_MIX!
 //
 // func pointAdd4xAVX2(out, p, q *Fe4x)
-TEXT ·pointAdd4xAVX2(SB), $1136-24
+TEXT ·pointAdd4xAVX2(SB), $1152-24
 	MOVQ p+8(FP), SI
 	MOVQ q+16(FP), DX
-	LEAQ 0(SP), R8
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
 
 // ADD_PRE1: Y0=(X1,Y1,Z1,T1), Y1=(Y1,X1,T1,Z1)
 //   S = Y0+Y1 = (X1+Y1, Y1+X1, ...) -> lane 0 = Y1+X1
@@ -617,10 +661,9 @@ TEXT ·pointAdd4xAVX2(SB), $1136-24
 	ADD_PRE1(256, ·fe4xConsts+128(SB))
 	ADD_PRE1(288, ·fe4xConsts+160(SB))
 
-	CARRY_1PASS_MEM(R9)
-
-	// Round 1: tmp2 (R10) = (PP, MM, ZZ2, TT2d)
-	MOVQ R9, SI
+	// Round 1: put tightly-carried q in SI and uncarried P1 (< 3p) in DX -> skips CARRY_1PASS_MEM!
+	MOVQ DX, SI
+	MOVQ R9, DX
 	MOVQ R10, DI
 	CALL ·feMul4x_sub(SB)
 
@@ -663,13 +706,14 @@ TEXT ·pointAdd4xAVX2(SB), $1136-24
 // Fused 2-round Extended Edwards subtraction: out = p - q
 //
 // func pointSub4xAVX2(out, p, q *Fe4x)
-TEXT ·pointSub4xAVX2(SB), $1456-24
+TEXT ·pointSub4xAVX2(SB), $1472-24
 	MOVQ p+8(FP), SI
 	MOVQ q+16(FP), DX
-	LEAQ 0(SP), R8
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
-	LEAQ 1120(SP), R11
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
+	LEAQ 1120(R8), R11
 
 // Swap lanes 0 & 1 of q using 1-cycle in-lane VPSHUFD + VPBLENDD (zero VPERMQ!)
 #define SWAPQ_LIMB(off) \
@@ -692,11 +736,9 @@ TEXT ·pointSub4xAVX2(SB), $1456-24
 	ADD_PRE1(256, ·fe4xConsts+128(SB))
 	ADD_PRE1(288, ·fe4xConsts+160(SB))
 
-	CARRY_1PASS_MEM(R9)
-
-	// Round 1: tmp2 (R10) = P1 * q_swapped
-	MOVQ R9, SI
-	MOVQ R11, DX
+	// Round 1: tightly-carried q_swapped in SI, uncarried P1 (< 3p) in DX
+	MOVQ R11, SI
+	MOVQ R9, DX
 	MOVQ R10, DI
 	CALL ·feMul4x_sub(SB)
 
@@ -738,11 +780,12 @@ TEXT ·pointSub4xAVX2(SB), $1456-24
 // by mult4 = (1, 1, 2, 2d).
 //
 // func pointToProjCached4xAVX2(out, p, mult4 *Fe4x)
-TEXT ·pointToProjCached4xAVX2(SB), $816-24
+TEXT ·pointToProjCached4xAVX2(SB), $832-24
 	MOVQ p+8(FP), SI
 	MOVQ mult4+16(FP), DX
-	LEAQ 0(SP), R8
-	LEAQ 480(SP), R9
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 480(R8), R9
 
 	ADD_PRE1(0,   ·fe4xConsts+96(SB))
 	ADD_PRE1(32,  ·fe4xConsts+160(SB))
@@ -755,10 +798,9 @@ TEXT ·pointToProjCached4xAVX2(SB), $816-24
 	ADD_PRE1(256, ·fe4xConsts+128(SB))
 	ADD_PRE1(288, ·fe4xConsts+160(SB))
 
-	CARRY_1PASS_MEM(R9)
-
-	// out = (Y+X, Y-X, Z, T) * (1, 1, 2, 2d) = (Y+X, Y-X, 2Z, 2dT)
-	MOVQ R9, SI
+	// out = (1, 1, 2, 2d) * (Y+X, Y-X, Z, T) — tightly-carried mult4 in SI!
+	MOVQ DX, SI
+	MOVQ R9, DX
 	MOVQ out+0(FP), DI
 	CALL ·feMul4x_sub(SB)
 	VZEROUPPER
@@ -774,16 +816,22 @@ TEXT ·pointDouble4x_sub(SB), NOSPLIT|NOFRAME, $0
 	MOVQ R9, SI
 	MOVQ R10, DI
 	CALL feSqr4x_sub<>(SB)
-	DBL_MIX(0,   ·fe4xConsts+96(SB),  ·fe4xConsts+192(SB))
-	DBL_MIX(32,  ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(64,  ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(96,  ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(128, ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(160, ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(192, ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(224, ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
-	DBL_MIX(256, ·fe4xConsts+128(SB), ·fe4xConsts+224(SB))
-	DBL_MIX(288, ·fe4xConsts+160(SB), ·fe4xConsts+256(SB))
+	VMOVDQU ·fe4xConsts+96(SB),  Y8
+	VMOVDQU ·fe4xConsts+128(SB), Y9
+	VMOVDQU ·fe4xConsts+160(SB), Y10
+	VMOVDQU ·fe4xConsts+192(SB), Y11
+	VMOVDQU ·fe4xConsts+224(SB), Y12
+	VMOVDQU ·fe4xConsts+256(SB), Y13
+	DBL_MIX(0,   Y8,  Y11)
+	DBL_MIX(32,  Y10, Y13)
+	DBL_MIX(64,  Y9,  Y12)
+	DBL_MIX(96,  Y10, Y13)
+	DBL_MIX(128, Y9,  Y12)
+	DBL_MIX(160, Y10, Y13)
+	DBL_MIX(192, Y9,  Y12)
+	DBL_MIX(224, Y10, Y13)
+	DBL_MIX(256, Y9,  Y12)
+	DBL_MIX(288, Y10, Y13)
 	CARRY_AND_PERM(R9, R9, R10)
 	MOVQ R9, SI
 	MOVQ R10, DX
@@ -794,30 +842,36 @@ TEXT ·pointDouble4x_sub(SB), NOSPLIT|NOFRAME, $0
 // pointAdd4x_sub sets (DI) = (SI) + (DX), using R8(scratch), R9(tmp1), R10(tmp2).
 TEXT ·pointAdd4x_sub(SB), NOSPLIT|NOFRAME, $0
 	MOVQ DI, CX
-	ADD_PRE1(0,   ·fe4xConsts+96(SB))
-	ADD_PRE1(32,  ·fe4xConsts+160(SB))
-	ADD_PRE1(64,  ·fe4xConsts+128(SB))
-	ADD_PRE1(96,  ·fe4xConsts+160(SB))
-	ADD_PRE1(128, ·fe4xConsts+128(SB))
-	ADD_PRE1(160, ·fe4xConsts+160(SB))
-	ADD_PRE1(192, ·fe4xConsts+128(SB))
-	ADD_PRE1(224, ·fe4xConsts+160(SB))
-	ADD_PRE1(256, ·fe4xConsts+128(SB))
-	ADD_PRE1(288, ·fe4xConsts+160(SB))
-	CARRY_1PASS_MEM(R9)
-	MOVQ R9, SI
+	VMOVDQU ·fe4xConsts+96(SB),  Y12
+	VMOVDQU ·fe4xConsts+128(SB), Y13
+	VMOVDQU ·fe4xConsts+160(SB), Y14
+	ADD_PRE1(0,   Y12)
+	ADD_PRE1(32,  Y14)
+	ADD_PRE1(64,  Y13)
+	ADD_PRE1(96,  Y14)
+	ADD_PRE1(128, Y13)
+	ADD_PRE1(160, Y14)
+	ADD_PRE1(192, Y13)
+	ADD_PRE1(224, Y14)
+	ADD_PRE1(256, Y13)
+	ADD_PRE1(288, Y14)
+	MOVQ DX, SI
+	MOVQ R9, DX
 	MOVQ R10, DI
 	CALL ·feMul4x_sub(SB)
-	ADD_MIX(0,   ·fe4xConsts+96(SB))
-	ADD_MIX(32,  ·fe4xConsts+160(SB))
-	ADD_MIX(64,  ·fe4xConsts+128(SB))
-	ADD_MIX(96,  ·fe4xConsts+160(SB))
-	ADD_MIX(128, ·fe4xConsts+128(SB))
-	ADD_MIX(160, ·fe4xConsts+160(SB))
-	ADD_MIX(192, ·fe4xConsts+128(SB))
-	ADD_MIX(224, ·fe4xConsts+160(SB))
-	ADD_MIX(256, ·fe4xConsts+128(SB))
-	ADD_MIX(288, ·fe4xConsts+160(SB))
+	VMOVDQU ·fe4xConsts+96(SB),  Y12
+	VMOVDQU ·fe4xConsts+128(SB), Y13
+	VMOVDQU ·fe4xConsts+160(SB), Y14
+	ADD_MIX(0,   Y12)
+	ADD_MIX(32,  Y14)
+	ADD_MIX(64,  Y13)
+	ADD_MIX(96,  Y14)
+	ADD_MIX(128, Y13)
+	ADD_MIX(160, Y14)
+	ADD_MIX(192, Y13)
+	ADD_MIX(224, Y14)
+	ADD_MIX(256, Y13)
+	ADD_MIX(288, Y14)
 	CARRY_AND_PERM(R9, R9, R10)
 	MOVQ R9, SI
 	MOVQ R10, DX
@@ -846,9 +900,8 @@ TEXT pointSub4x_sub<>(SB), NOSPLIT|NOFRAME, $0
 	ADD_PRE1(224, ·fe4xConsts+160(SB))
 	ADD_PRE1(256, ·fe4xConsts+128(SB))
 	ADD_PRE1(288, ·fe4xConsts+160(SB))
-	CARRY_1PASS_MEM(R9)
-	MOVQ R9, SI
-	MOVQ R12, DX
+	MOVQ R12, SI
+	MOVQ R9, DX
 	MOVQ R10, DI
 	CALL ·feMul4x_sub(SB)
 	SUB_MIX(0,   ·fe4xConsts+96(SB))
@@ -880,8 +933,8 @@ TEXT ·pointToProjCached4x_sub(SB), NOSPLIT|NOFRAME, $0
 	ADD_PRE1(224, ·fe4xConsts+160(SB))
 	ADD_PRE1(256, ·fe4xConsts+128(SB))
 	ADD_PRE1(288, ·fe4xConsts+160(SB))
-	CARRY_1PASS_MEM(R9)
-	MOVQ R9, SI
+	MOVQ DX, SI
+	MOVQ R9, DX
 	CALL ·feMul4x_sub(SB)
 	RET
 
@@ -915,31 +968,32 @@ TEXT copyFe4x_sub<>(SB), NOSPLIT|NOFRAME, $0
 //   4640..4959(SP): 320-byte cur
 //
 // func strausVerifyAVX2(out, pA, pR, mult4 *Fe4x, cols *[4]Fe4x, uNaf, vNaf *int8, top int)
-TEXT ·strausVerifyAVX2(SB), $4960-64
-	LEAQ 0(SP), R8
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
-	LEAQ 1440(SP), R12
+TEXT ·strausVerifyAVX2(SB), $4992-64
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
+	LEAQ 1440(R8), R12
 
-	// Helper macro: build 4 odd multiples [1,3,5,7]*srcPtr into tblBase(SP)
+	// Helper macro: build 4 odd multiples [1,3,5,7]*srcPtr into tblBase(R8)
 #define BUILD_NAF4_TBL(srcPtr, tblOff) \
-	MOVQ srcPtr, SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+0)(SP), DI; CALL ·pointToProjCached4x_sub(SB); \
-	MOVQ srcPtr, SI; LEAQ 4640(SP), DI; CALL copyFe4x_sub<>(SB); \
-	LEAQ 4640(SP), R11; CALL ·pointDouble4x_sub(SB); \
-	LEAQ 4640(SP), SI; MOVQ mult4+24(FP), DX; LEAQ 4320(SP), DI; CALL ·pointToProjCached4x_sub(SB); \
-	MOVQ srcPtr, SI; LEAQ 4640(SP), DI; CALL copyFe4x_sub<>(SB); \
-	LEAQ 4640(SP), SI; LEAQ 4320(SP), DX; LEAQ 4640(SP), DI; CALL ·pointAdd4x_sub(SB); \
-	LEAQ 4640(SP), SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+320)(SP), DI; CALL ·pointToProjCached4x_sub(SB); \
-	LEAQ 4640(SP), SI; LEAQ 4320(SP), DX; LEAQ 4640(SP), DI; CALL ·pointAdd4x_sub(SB); \
-	LEAQ 4640(SP), SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+640)(SP), DI; CALL ·pointToProjCached4x_sub(SB); \
-	LEAQ 4640(SP), SI; LEAQ 4320(SP), DX; LEAQ 4640(SP), DI; CALL ·pointAdd4x_sub(SB); \
-	LEAQ 4640(SP), SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+960)(SP), DI; CALL ·pointToProjCached4x_sub(SB)
+	MOVQ srcPtr, SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+0)(R8), DI; CALL ·pointToProjCached4x_sub(SB); \
+	MOVQ srcPtr, SI; LEAQ 4640(R8), DI; CALL copyFe4x_sub<>(SB); \
+	LEAQ 4640(R8), R11; CALL ·pointDouble4x_sub(SB); \
+	LEAQ 4640(R8), SI; MOVQ mult4+24(FP), DX; LEAQ 4320(R8), DI; CALL ·pointToProjCached4x_sub(SB); \
+	MOVQ srcPtr, SI; LEAQ 4640(R8), DI; CALL copyFe4x_sub<>(SB); \
+	LEAQ 4640(R8), SI; LEAQ 4320(R8), DX; LEAQ 4640(R8), DI; CALL ·pointAdd4x_sub(SB); \
+	LEAQ 4640(R8), SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+320)(R8), DI; CALL ·pointToProjCached4x_sub(SB); \
+	LEAQ 4640(R8), SI; LEAQ 4320(R8), DX; LEAQ 4640(R8), DI; CALL ·pointAdd4x_sub(SB); \
+	LEAQ 4640(R8), SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+640)(R8), DI; CALL ·pointToProjCached4x_sub(SB); \
+	LEAQ 4640(R8), SI; LEAQ 4320(R8), DX; LEAQ 4640(R8), DI; CALL ·pointAdd4x_sub(SB); \
+	LEAQ 4640(R8), SI; MOVQ mult4+24(FP), DX; LEAQ (tblOff+960)(R8), DI; CALL ·pointToProjCached4x_sub(SB)
 
 	BUILD_NAF4_TBL(pA+8(FP), 1760)
 	BUILD_NAF4_TBL(pR+16(FP), 3040)
 
 	// Initialize acc (R11) = identity (0, 1, 1, 0)
-	LEAQ 1120(SP), R11
+	LEAQ 1120(R8), R11
 	VMOVDQU fe4xIdExt<>(SB), Y0
 	VPXOR   X1, X1, X1
 	VMOVDQU Y0, 0(R11)
@@ -967,7 +1021,7 @@ sv_check_u:
 	SHRQ    $1, AX
 	SHLQ    $6, AX
 	LEAQ    (AX)(AX*4), AX
-	LEAQ    1760(SP)(AX*1), DX
+	LEAQ    1760(R8)(AX*1), DX
 	MOVQ    R11, SI
 	MOVQ    R11, DI
 	CALL    pointSub4x_sub<>(SB)
@@ -976,7 +1030,7 @@ sv_u_pos:
 	SHRQ    $1, AX
 	SHLQ    $6, AX
 	LEAQ    (AX)(AX*4), AX
-	LEAQ    1760(SP)(AX*1), DX
+	LEAQ    1760(R8)(AX*1), DX
 	MOVQ    R11, SI
 	MOVQ    R11, DI
 	CALL    ·pointAdd4x_sub(SB)
@@ -991,7 +1045,7 @@ sv_check_v:
 	SHRQ    $1, AX
 	SHLQ    $6, AX
 	LEAQ    (AX)(AX*4), AX
-	LEAQ    3040(SP)(AX*1), DX
+	LEAQ    3040(R8)(AX*1), DX
 	MOVQ    R11, SI
 	MOVQ    R11, DI
 	CALL    pointSub4x_sub<>(SB)
@@ -1000,7 +1054,7 @@ sv_v_pos:
 	SHRQ    $1, AX
 	SHLQ    $6, AX
 	LEAQ    (AX)(AX*4), AX
-	LEAQ    3040(SP)(AX*1), DX
+	LEAQ    3040(R8)(AX*1), DX
 	MOVQ    R11, SI
 	MOVQ    R11, DI
 	CALL    ·pointAdd4x_sub(SB)
@@ -1039,11 +1093,12 @@ sv_next:
 //   1120..1439(SP): 320-byte acc (R11)
 //
 // func combineBitAccsAVX2(out *Fe4x, pts *Fe4x, n int, cols *[4]Fe4x)
-TEXT ·combineBitAccsAVX2(SB), $1440-32
-	LEAQ 0(SP), R8
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
-	LEAQ 1120(SP), R11
+TEXT ·combineBitAccsAVX2(SB), $1472-32
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
+	LEAQ 1120(R8), R11
 
 	// Initialize acc = identity (0, 1, 1, 0)
 	VMOVDQU fe4xIdExt<>(SB), Y0
@@ -1098,7 +1153,7 @@ cba_done:
 // for i = 1..n-1 inside ONE AVX2 call (zero intermediate VZEROUPPERs / MXCSR guards).
 //
 // func fe4xPrefixMulAVX2(prefix, z *Fe4x, n int)
-TEXT ·fe4xPrefixMulAVX2(SB), $480-24
+TEXT ·fe4xPrefixMulAVX2(SB), $512-24
 	MOVQ n+16(FP), CX
 	CMPQ CX, $0
 	JLE  fpm_done
@@ -1108,7 +1163,8 @@ TEXT ·fe4xPrefixMulAVX2(SB), $480-24
 	DECQ CX
 	JEQ  fpm_done
 
-	LEAQ 0(SP), R8
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
 	MOVQ prefix+0(FP), R9   // prev = &prefix[i-1]
 	MOVQ z+8(FP), R10
 	ADDQ $320, R10          // curZ = &z[i]
@@ -1141,16 +1197,17 @@ fpm_done:
 //   1440..1759(SP): 320-byte axy  (R12)
 //
 // func fe4xBatchToAffineAVX2(invAcc, d2Four, prefix, tX, tY, tZ, outYpX, outYmX, outT2d, outNegT2d *Fe4x, n int)
-TEXT ·fe4xBatchToAffineAVX2(SB), $1760-88
+TEXT ·fe4xBatchToAffineAVX2(SB), $1792-88
 	MOVQ n+80(FP), BX
 	DECQ BX
 	JL   bta_done
 
-	LEAQ 0(SP), R8
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
-	LEAQ 1120(SP), R11
-	LEAQ 1440(SP), R12
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
+	LEAQ 1120(R8), R11
+	LEAQ 1440(R8), R12
 
 	// R13 = BX * 320
 	MOVQ BX, R13

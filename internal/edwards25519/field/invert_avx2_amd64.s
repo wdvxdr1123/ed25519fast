@@ -328,3 +328,652 @@ div30_done:
 	MOVQ    $0, 8(SP)
 	VZEROUPPER
 	RET
+
+// Variable-time 62-bit Pornin binary GCD modular inversion modulo p = 2^255 - 19
+// for PUBLIC inputs only (BMI1 TZCNTQ + BMI2 MULXQ/SHRXQ/SHLXQ/BZHIQ).
+//
+// Input:  canonical 0 < a < p in (a0, a1, a2, a3).
+// Output: out4 = [4]uint64 v in [0, 2p) such that a^-1 == v * 2^(-64*k64) (mod p),
+//         returning k64 = totalShifts >> 6.
+//
+// Stack layout (224 bytes):
+//   0..24(SP):    a[0..3]
+//   32..56(SP):   b[0..3]
+//   64..88(SP):   u[0..3]
+//   96..120(SP):  v[0..3]
+//   128(SP):      f0
+//   136(SP):      g0
+//   144(SP):      f1
+//   152(SP):      g1
+//   160(SP):      kTotal
+//   168(SP):      tCur
+//   176(SP):      negA
+//   184(SP):      negB
+//   192..216(SP): tmp[0..3] (newA / newU)
+
+// func feInvertPublicBGCD(out4 *[4]uint64, a0, a1, a2, a3 uint64) uint64
+TEXT ·feInvertPublicBGCD(SB), NOSPLIT, $240-48
+
+// Branchless signed linear combination: r = (f * a + g * b) >> t into dstOff(SP),
+// negating r if negative and writing 1 (else 0) to negOff(SP).
+#define AB_LINCOMB(fOff, gOff, dstOff, negOff) \
+	/* 1. P = f * a (signed 5-limb in R8..R12, branchless sign handling) */ \
+	MOVQ  fOff(SP), DX; \
+	MOVQ  DX, R15; \
+	SARQ  $63, R15; \
+	XORQ  R15, DX; \
+	SUBQ  R15, DX; \
+	MULXQ 0(SP), R8, R9; \
+	MULXQ 8(SP), AX, R10;  ADDQ AX, R9;  ADCQ $0, R10; \
+	MULXQ 16(SP), AX, R11; ADDQ AX, R10; ADCQ $0, R11; \
+	MULXQ 24(SP), AX, R12; ADDQ AX, R11; ADCQ $0, R12; \
+	XORQ  R15, R8; XORQ R15, R9; XORQ R15, R10; XORQ R15, R11; XORQ R15, R12; \
+	NEGQ  R15; \
+	ADDQ  R15, R8; ADCQ $0, R9; ADCQ $0, R10; ADCQ $0, R11; ADCQ $0, R12; \
+	/* 2. Q = g * b (signed 5-limb in SI, DI, BX, R13, R14, branchless) */ \
+	MOVQ  gOff(SP), DX; \
+	MOVQ  DX, R15; \
+	SARQ  $63, R15; \
+	XORQ  R15, DX; \
+	SUBQ  R15, DX; \
+	MULXQ 32(SP), SI, DI; \
+	MULXQ 40(SP), AX, BX;  ADDQ AX, DI;  ADCQ $0, BX; \
+	MULXQ 48(SP), AX, R13; ADDQ AX, BX;  ADCQ $0, R13; \
+	MULXQ 56(SP), AX, R14; ADDQ AX, R13; ADCQ $0, R14; \
+	XORQ  R15, SI; XORQ R15, DI; XORQ R15, BX; XORQ R15, R13; XORQ R15, R14; \
+	NEGQ  R15; \
+	ADDQ  R15, SI; ADCQ $0, DI; ADCQ $0, BX; ADCQ $0, R13; ADCQ $0, R14; \
+	/* 3. P + Q, then arithmetic right shift by t = 168(SP) */ \
+	ADDQ  SI, R8; ADCQ DI, R9; ADCQ BX, R10; ADCQ R13, R11; ADCQ R14, R12; \
+	MOVQ  168(SP), CX; \
+	SHRQ  CL, R9, R8; \
+	SHRQ  CL, R10, R9; \
+	SHRQ  CL, R11, R10; \
+	SHRQ  CL, R12, R11; \
+	/* 4. Branchless abs(R8..R11) and record negOff */ \
+	MOVQ  R11, AX; \
+	SARQ  $63, AX; \
+	XORQ  AX, R8; XORQ AX, R9; XORQ AX, R10; XORQ AX, R11; \
+	NEGQ  AX; \
+	ADDQ  AX, R8; ADCQ $0, R9; ADCQ $0, R10; ADCQ $0, R11; \
+	MOVQ  AX, negOff(SP); \
+	MOVQ  R8, (dstOff+0)(SP); \
+	MOVQ  R9, (dstOff+8)(SP); \
+	MOVQ  R10, (dstOff+16)(SP); \
+	MOVQ  R11, (dstOff+24)(SP)
+
+// 3-limb branchless AB_LINCOMB (when a[3]==b[3]==0).
+#define AB_LINCOMB3(fOff, gOff, dstOff, negOff) \
+	MOVQ  fOff(SP), DX; \
+	MOVQ  DX, R15; SARQ $63, R15; XORQ R15, DX; SUBQ R15, DX; \
+	MULXQ 0(SP), R8, R9; \
+	MULXQ 8(SP), AX, R10;  ADDQ AX, R9;  ADCQ $0, R10; \
+	MULXQ 16(SP), AX, R11; ADDQ AX, R10; ADCQ $0, R11; \
+	XORQ  R15, R8; XORQ R15, R9; XORQ R15, R10; XORQ R15, R11; \
+	NEGQ  R15; \
+	ADDQ  R15, R8; ADCQ $0, R9; ADCQ $0, R10; ADCQ $0, R11; \
+	MOVQ  gOff(SP), DX; \
+	MOVQ  DX, R15; SARQ $63, R15; XORQ R15, DX; SUBQ R15, DX; \
+	MULXQ 32(SP), SI, DI; \
+	MULXQ 40(SP), AX, BX;  ADDQ AX, DI;  ADCQ $0, BX; \
+	MULXQ 48(SP), AX, R13; ADDQ AX, BX;  ADCQ $0, R13; \
+	XORQ  R15, SI; XORQ R15, DI; XORQ R15, BX; XORQ R15, R13; \
+	NEGQ  R15; \
+	ADDQ  R15, SI; ADCQ $0, DI; ADCQ $0, BX; ADCQ $0, R13; \
+	ADDQ  SI, R8; ADCQ DI, R9; ADCQ BX, R10; ADCQ R13, R11; \
+	MOVQ  168(SP), CX; \
+	SHRQ  CL, R9, R8; \
+	SHRQ  CL, R10, R9; \
+	SHRQ  CL, R11, R10; \
+	MOVQ  R10, AX; SARQ $63, AX; \
+	XORQ  AX, R8; XORQ AX, R9; XORQ AX, R10; \
+	NEGQ  AX; \
+	ADDQ  AX, R8; ADCQ $0, R9; ADCQ $0, R10; \
+	MOVQ  AX, negOff(SP); \
+	MOVQ  R8, (dstOff+0)(SP); \
+	MOVQ  R9, (dstOff+8)(SP); \
+	MOVQ  R10, (dstOff+16)(SP); \
+	MOVQ  $0, (dstOff+24)(SP)
+
+// 2-limb branchless AB_LINCOMB (when a[2..3]==b[2..3]==0).
+#define AB_LINCOMB2(fOff, gOff, dstOff, negOff) \
+	MOVQ  fOff(SP), DX; \
+	MOVQ  DX, R15; SARQ $63, R15; XORQ R15, DX; SUBQ R15, DX; \
+	MULXQ 0(SP), R8, R9; \
+	MULXQ 8(SP), AX, R10; ADDQ AX, R9; ADCQ $0, R10; \
+	XORQ  R15, R8; XORQ R15, R9; XORQ R15, R10; \
+	NEGQ  R15; \
+	ADDQ  R15, R8; ADCQ $0, R9; ADCQ $0, R10; \
+	MOVQ  gOff(SP), DX; \
+	MOVQ  DX, R15; SARQ $63, R15; XORQ R15, DX; SUBQ R15, DX; \
+	MULXQ 32(SP), SI, DI; \
+	MULXQ 40(SP), AX, BX; ADDQ AX, DI; ADCQ $0, BX; \
+	XORQ  R15, SI; XORQ R15, DI; XORQ R15, BX; \
+	NEGQ  R15; \
+	ADDQ  R15, SI; ADCQ $0, DI; ADCQ $0, BX; \
+	ADDQ  SI, R8; ADCQ DI, R9; ADCQ BX, R10; \
+	MOVQ  168(SP), CX; \
+	SHRQ  CL, R9, R8; \
+	SHRQ  CL, R10, R9; \
+	MOVQ  R9, AX; SARQ $63, AX; \
+	XORQ  AX, R8; XORQ AX, R9; \
+	NEGQ  AX; \
+	ADDQ  AX, R8; ADCQ $0, R9; \
+	MOVQ  AX, negOff(SP); \
+	MOVQ  R8, (dstOff+0)(SP); \
+	MOVQ  R9, (dstOff+8)(SP); \
+	MOVQ  $0, (dstOff+16)(SP); \
+	MOVQ  $0, (dstOff+24)(SP)
+
+// Signed 2-limb UV_LINCOMB2: |u|,|v| <= 2^124 => |w| <= 2^186 < 2^191 (sign-extended to 4 limbs).
+#define UV_LINCOMB2(fOff, gOff, negOff, dstOff) \
+	MOVQ  negOff(SP), CX; NEGQ CX; \
+	MOVQ  fOff(SP), DX;   XORQ CX, DX;  SUBQ CX, DX; \
+	MOVQ  gOff(SP), R15;  XORQ CX, R15; SUBQ CX, R15; \
+	/* P = f_eff * u (signed 2-limb u -> signed 3-limb P in R8..R10) */ \
+	MOVQ  64(SP), SI; MOVQ 72(SP), DI; \
+	MOVQ  DI, R14; SARQ $63, R14; \
+	XORQ  R14, SI; XORQ R14, DI; MOVQ R14, AX; NEGQ AX; ADDQ AX, SI; ADCQ $0, DI; \
+	MOVQ  DX, CX;  SARQ $63, CX; \
+	XORQ  CX, DX;  SUBQ CX, DX; \
+	XORQ  CX, R14; /* signP */ \
+	MULXQ SI, R8, R9; \
+	MULXQ DI, AX, R10; ADDQ AX, R9; ADCQ $0, R10; \
+	XORQ  R14, R8; XORQ R14, R9; XORQ R14, R10; \
+	NEGQ  R14; ADDQ R14, R8; ADCQ $0, R9; ADCQ $0, R10; \
+	/* Q = g_eff * v (signed 2-limb v -> signed 3-limb Q in R11..R13) */ \
+	MOVQ  96(SP), SI; MOVQ 104(SP), DI; \
+	MOVQ  DI, R14; SARQ $63, R14; \
+	XORQ  R14, SI; XORQ R14, DI; MOVQ R14, AX; NEGQ AX; ADDQ AX, SI; ADCQ $0, DI; \
+	MOVQ  R15, DX; MOVQ R15, CX; SARQ $63, CX; \
+	XORQ  CX, DX;  SUBQ CX, DX; \
+	XORQ  CX, R14; /* signQ */ \
+	MULXQ SI, R11, R12; \
+	MULXQ DI, AX, R13; ADDQ AX, R12; ADCQ $0, R13; \
+	XORQ  R14, R11; XORQ R14, R12; XORQ R14, R13; \
+	NEGQ  R14; ADDQ R14, R11; ADCQ $0, R12; ADCQ $0, R13; \
+	ADDQ  R11, R8; ADCQ R12, R9; ADCQ R13, R10; \
+	MOVQ  R10, R11; SARQ $63, R11; \
+	MOVQ  R8, (dstOff+0)(SP); MOVQ R9, (dstOff+8)(SP); \
+	MOVQ  R10, (dstOff+16)(SP); MOVQ R11, (dstOff+24)(SP)
+
+// Signed 3-limb UV_LINCOMB3: |u|,|v| <= 2^186 => |w| <= 2^248 < p, wrapped to [0, 2p).
+#define UV_LINCOMB3(fOff, gOff, negOff, dstOff) \
+	MOVQ  negOff(SP), CX; NEGQ CX; \
+	MOVQ  fOff(SP), DX;   XORQ CX, DX;  SUBQ CX, DX; \
+	MOVQ  gOff(SP), R15;  XORQ CX, R15; SUBQ CX, R15; \
+	/* P = f_eff * u (signed 3-limb u -> signed 4-limb P in R8..R11) */ \
+	MOVQ  64(SP), SI; MOVQ 72(SP), DI; MOVQ 80(SP), BX; \
+	MOVQ  BX, R14; SARQ $63, R14; \
+	XORQ  R14, SI; XORQ R14, DI; XORQ R14, BX; \
+	MOVQ  R14, AX; NEGQ AX; ADDQ AX, SI; ADCQ $0, DI; ADCQ $0, BX; \
+	MOVQ  DX, CX;  SARQ $63, CX; \
+	XORQ  CX, DX;  SUBQ CX, DX; \
+	XORQ  CX, R14; /* signP */ \
+	MULXQ SI, R8, R9; \
+	MULXQ DI, AX, R10; ADDQ AX, R9;  ADCQ $0, R10; \
+	MULXQ BX, AX, R11; ADDQ AX, R10; ADCQ $0, R11; \
+	XORQ  R14, R8; XORQ R14, R9; XORQ R14, R10; XORQ R14, R11; \
+	NEGQ  R14; ADDQ R14, R8; ADCQ $0, R9; ADCQ $0, R10; ADCQ $0, R11; \
+	/* Q = g_eff * v (signed 3-limb v -> signed 4-limb Q in R12, R13, BX, SI) */ \
+	MOVQ  96(SP), SI; MOVQ 104(SP), DI; MOVQ 112(SP), BX; \
+	MOVQ  BX, R14; SARQ $63, R14; \
+	XORQ  R14, SI; XORQ R14, DI; XORQ R14, BX; \
+	MOVQ  R14, AX; NEGQ AX; ADDQ AX, SI; ADCQ $0, DI; ADCQ $0, BX; \
+	MOVQ  R15, DX; MOVQ R15, CX; SARQ $63, CX; \
+	XORQ  CX, DX;  SUBQ CX, DX; \
+	XORQ  CX, R14; /* signQ */ \
+	MULXQ SI, R12, R13; \
+	MULXQ DI, AX, CX;  ADDQ AX, R13; ADCQ $0, CX; \
+	MULXQ BX, AX, SI;  ADDQ AX, CX;  ADCQ $0, SI; \
+	XORQ  R14, R12; XORQ R14, R13; XORQ R14, CX; XORQ R14, SI; \
+	NEGQ  R14; ADDQ R14, R12; ADCQ $0, R13; ADCQ $0, CX; ADCQ $0, SI; \
+	ADDQ  R12, R8; ADCQ R13, R9; ADCQ CX, R10; ADCQ SI, R11; \
+	/* Convert signed |w| < p into [0, 2p) by adding 2p if negative */ \
+	MOVQ  R11, DX; SARQ $63, DX; \
+	MOVQ  $-38, AX; ANDQ DX, AX; \
+	ADDQ  AX, R8; ADCQ DX, R9; ADCQ DX, R10; ADCQ DX, R11; \
+	MOVQ  R8, (dstOff+0)(SP); MOVQ R9, (dstOff+8)(SP); \
+	MOVQ  R10, (dstOff+16)(SP); MOVQ R11, (dstOff+24)(SP)
+
+// Branchless modular linear combination: w = (f_eff * u + g_eff * v) mod p in [0, 2p),
+// where (f_eff, g_eff) = -(f, g) if negOff(SP) != 0.
+#define UV_LINCOMB(fOff, gOff, negOff, dstOff) \
+	MOVQ  negOff(SP), CX; \
+	NEGQ  CX;                     /* 0 or -1 */ \
+	MOVQ  fOff(SP), DX; \
+	XORQ  CX, DX; SUBQ CX, DX;   /* f_eff */ \
+	MOVQ  gOff(SP), R15; \
+	XORQ  CX, R15; SUBQ CX, R15; /* g_eff */ \
+	/* Branchless u_eff = (f_eff < 0) ? (2p - u) : u */ \
+	MOVQ  64(SP), SI; \
+	MOVQ  72(SP), DI; \
+	MOVQ  80(SP), BX; \
+	MOVQ  88(SP), R13; \
+	MOVQ  $-38, R8;  SUBQ SI, R8; \
+	MOVQ  $-1,  R9;  SBBQ DI, R9; \
+	MOVQ  $-1,  R10; SBBQ BX, R10; \
+	MOVQ  $-1,  R11; SBBQ R13, R11; \
+	MOVQ  DX, R14; \
+	SARQ  $63, R14; \
+	XORQ  R14, DX; SUBQ R14, DX; /* |f_eff| */ \
+	TESTQ R14, R14; \
+	CMOVQNE R8, SI; \
+	CMOVQNE R9, DI; \
+	CMOVQNE R10, BX; \
+	CMOVQNE R11, R13; \
+	MULXQ SI, R8, R9; \
+	MULXQ DI, AX, R10;  ADDQ AX, R9;  ADCQ $0, R10; \
+	MULXQ BX, AX, R11;  ADDQ AX, R10; ADCQ $0, R11; \
+	MULXQ R13, AX, R12; ADDQ AX, R11; ADCQ $0, R12; \
+	/* Branchless v_eff = (g_eff < 0) ? (2p - v) : v */ \
+	MOVQ  96(SP), SI; \
+	MOVQ  104(SP), DI; \
+	MOVQ  112(SP), BX; \
+	MOVQ  120(SP), R13; \
+	MOVQ  $-38, AX; SUBQ SI, AX; \
+	MOVQ  $-1,  CX; SBBQ DI, CX; \
+	MOVQ  $-1,  DX; SBBQ BX, DX; \
+	MOVQ  $-1,  R14; SBBQ R13, R14; \
+	TESTQ R15, R15; \
+	CMOVQMI AX, SI; \
+	CMOVQMI CX, DI; \
+	CMOVQMI DX, BX; \
+	CMOVQMI R14, R13; \
+	MOVQ  R15, DX; \
+	SARQ  $63, R15; \
+	XORQ  R15, DX; SUBQ R15, DX; /* |g_eff| */ \
+	MULXQ SI, R14, R15; \
+	MULXQ DI, AX, CX;  ADDQ AX, R15; ADCQ $0, CX; \
+	MULXQ BX, AX, DI;  ADDQ AX, CX;  ADCQ $0, DI; \
+	MULXQ R13, AX, BX; ADDQ AX, DI;  ADCQ $0, BX; \
+	ADDQ  R14, R8; \
+	ADCQ  R15, R9; \
+	ADCQ  CX, R10; \
+	ADCQ  DI, R11; \
+	ADCQ  BX, R12; \
+	SHLQ  $1, R11, R12; \
+	BTRQ  $63, R11; \
+	MOVQ  $19, DX; \
+	MULXQ R12, AX, CX; \
+	ADDQ  AX, R8; \
+	ADCQ  CX, R9; \
+	ADCQ  $0, R10; \
+	ADCQ  $0, R11; \
+	MOVQ  R8, (dstOff+0)(SP); \
+	MOVQ  R9, (dstOff+8)(SP); \
+	MOVQ  R10, (dstOff+16)(SP); \
+	MOVQ  R11, (dstOff+24)(SP)
+
+	// a = (a0, a1, a2, a3)
+	MOVQ a0+8(FP), AX;  MOVQ AX, 0(SP)
+	MOVQ a1+16(FP), AX; MOVQ AX, 8(SP)
+	MOVQ a2+24(FP), AX; MOVQ AX, 16(SP)
+	MOVQ a3+32(FP), AX; MOVQ AX, 24(SP)
+
+	// b = p = 2^255 - 19
+	MOVQ $-19, AX;                MOVQ AX, 32(SP)
+	MOVQ $-1, AX;                 MOVQ AX, 40(SP)
+	MOVQ AX, 48(SP)
+	MOVQ $0x7fffffffffffffff, AX; MOVQ AX, 56(SP)
+
+	// u = 1, v = 0, kTotal = 0, iterCount = 0
+	MOVQ $1, 64(SP)
+	MOVQ $0, 72(SP)
+	MOVQ $0, 80(SP)
+	MOVQ $0, 88(SP)
+	MOVQ $0, 96(SP)
+	MOVQ $0, 104(SP)
+	MOVQ $0, 112(SP)
+	MOVQ $0, 120(SP)
+	MOVQ $0, 160(SP)
+	MOVQ $0, 224(SP)
+
+bgcd_outer:
+	// Check if a == 0 (if so, b == 1 and we are done)
+	MOVQ 0(SP), AX
+	MOVQ 8(SP), CX
+	ORQ  AX, CX
+	ORQ  16(SP), CX
+	ORQ  24(SP), CX
+	JZ   bgcd_done
+
+	MOVQ 32(SP), BX
+
+	// Determine highest non-zero limb of (a | b) and extract top 64 bits (SI=a_hi, DI=b_hi)
+	MOVQ 24(SP), DX
+	ORQ  56(SP), DX
+	JNZ  bgcd_top3
+
+	MOVQ 16(SP), DX
+	ORQ  48(SP), DX
+	JNZ  bgcd_top2
+
+	MOVQ 8(SP), DX
+	ORQ  40(SP), DX
+	JNZ  bgcd_top1
+
+	// --- Final 64-bit exact fast path: a = AX, b = BX ---
+	MOVQ $1, R8
+	XORQ R9, R9
+	XORQ R10, R10
+	MOVQ $1, R11
+	MOVQ $62, R12
+
+	// Initial trailing-zero shift of AX
+	TZCNTQ  AX, CX
+	SUBQ    CX, R12
+	JLE     bgcd_fin64_clamp
+	SHRXQ   CX, AX, AX
+	SHLXQ   CX, R10, R10
+	SHLXQ   CX, R11, R11
+
+bgcd_fin64_loop:
+	MOVQ    BX, R13; SUBQ AX, R13
+	MOVQ    AX, R15; SUBQ BX, R15   // R15 = AX - BX (same tzcnt as R13; untouched by CMOV!)
+	JZ      bgcd_fin64_eq           // AX == BX => a becomes 0, DONE!
+	CMOVQCS AX, BX
+	MOVQ    R15, AX
+	CMOVQCS R13, AX
+
+	MOVQ    R8, DX;  CMOVQCS R10, R8;  CMOVQCS DX, R10
+	MOVQ    R9, R13; CMOVQCS R11, R9;  CMOVQCS R13, R11
+	SUBQ    R10, R8
+	SUBQ    R11, R9
+
+	// TZCNTQ writes CX (never touched by R8/R9 swap, avoiding false dep on CX!)
+	TZCNTQ  R15, CX
+	SUBQ    CX, R12
+	JLE     bgcd_fin64_clamp
+	SHRXQ   CX, AX, AX
+	SHLXQ   CX, R10, R10
+	SHLXQ   CX, R11, R11
+	JMP     bgcd_fin64_loop
+
+bgcd_fin64_eq:
+	XORQ    AX, AX
+	SUBQ    R10, R8
+	SUBQ    R11, R9
+	JMP     bgcd_fin64_done
+
+bgcd_fin64_clamp:
+	ADDQ    R12, CX
+	SHRXQ   CX, AX, AX
+	SHLXQ   CX, R10, R10
+	SHLXQ   CX, R11, R11
+	XORQ    R12, R12
+
+bgcd_fin64_done:
+	MOVQ    AX, 0(SP)
+	MOVQ    BX, 32(SP)
+	MOVQ    R8, 128(SP)
+	MOVQ    R9, 136(SP)
+	MOVQ    R10, 144(SP)
+	MOVQ    R11, 152(SP)
+	MOVQ    $62, CX
+	SUBQ    R12, CX
+	ADDQ    CX, 160(SP)
+	MOVQ    $0, 176(SP)
+	MOVQ    $0, 184(SP)
+
+	// If iterCount < 4 (small input), convert signed (u, v) to [0, 2p) before UV_LINCOMB.
+	CMPQ    224(SP), $4
+	JGE     bgcd_fin64_uv_ready
+	MOVQ    88(SP), DX; SARQ $63, DX; MOVQ $-38, R8; ANDQ DX, R8
+	ADDQ    R8, 64(SP); ADCQ DX, 72(SP); ADCQ DX, 80(SP); ADCQ DX, 88(SP)
+	MOVQ    120(SP), DX; SARQ $63, DX; MOVQ $-38, R8; ANDQ DX, R8
+	ADDQ    R8, 96(SP); ADCQ DX, 104(SP); ADCQ DX, 112(SP); ADCQ DX, 120(SP)
+	MOVQ    $4, 224(SP)
+
+bgcd_fin64_uv_ready:
+	TESTQ   AX, AX
+	JZ      bgcd_fin64_only_v
+
+	UV_LINCOMB(128, 136, 176, 192)
+	UV_LINCOMB(144, 152, 184, 96)
+	MOVQ 192(SP), AX; MOVQ AX, 64(SP)
+	MOVQ 200(SP), AX; MOVQ AX, 72(SP)
+	MOVQ 208(SP), AX; MOVQ AX, 80(SP)
+	MOVQ 216(SP), AX; MOVQ AX, 88(SP)
+	JMP  bgcd_outer
+
+bgcd_fin64_only_v:
+	UV_LINCOMB(144, 152, 184, 96)
+	JMP  bgcd_done
+
+bgcd_top3:
+	BSRQ DX, CX
+	XORQ $63, CX
+	MOVQ 24(SP), SI; MOVQ 16(SP), R13; SHLQ CL, R13, SI
+	MOVQ 56(SP), DI; MOVQ 48(SP), R14; SHLQ CL, R14, DI
+	MOVQ $3, 184(SP)              // save limb mode (3 = 4-limb)
+	JMP  bgcd_inner_start
+
+bgcd_top2:
+	BSRQ DX, CX
+	XORQ $63, CX
+	MOVQ 16(SP), SI; MOVQ 8(SP), R13;  SHLQ CL, R13, SI
+	MOVQ 48(SP), DI; MOVQ 40(SP), R14; SHLQ CL, R14, DI
+	MOVQ $2, 184(SP)              // save limb mode (2 = 3-limb)
+	JMP  bgcd_inner_start
+
+bgcd_top1:
+	BSRQ DX, CX
+	XORQ $63, CX
+	MOVQ 8(SP), SI;  MOVQ 0(SP), R13;  SHLQ CL, R13, SI
+	MOVQ 40(SP), DI; MOVQ 32(SP), R14; SHLQ CL, R14, DI
+	MOVQ $1, 184(SP)              // save limb mode (1 = 2-limb)
+
+bgcd_inner_start:
+	MOVQ $1, R8
+	XORQ R9, R9
+	XORQ R10, R10
+	MOVQ $1, R11
+	MOVQ $62, R12
+
+	// Initial trailing-zero shift of AX
+	TZCNTQ  AX, CX
+	SUBQ    CX, R12
+	JLE     bgcd_inner_clamp
+	SHRXQ   CX, AX, AX
+	SHRXQ   CX, SI, SI
+	SHLXQ   CX, R10, R10
+	SHLXQ   CX, R11, R11
+
+bgcd_inner_loop:
+	MOVQ    AX, R15; SUBQ BX, R15   // R15 = a_lo - b_lo (exact same tzcnt as R14; untouched by CMOV!)
+	MOVQ    BX, R14; SUBQ AX, R14   // R14 = b_lo - a_lo
+	MOVQ    DI, R13; SUBQ SI, R13   // R13 = b_hi - a_hi
+	MOVQ    SI, DX;  SUBQ DI, DX    // DX  = a_hi - b_hi, CF = (a_hi < b_hi)
+
+	CMOVQCS SI, DI
+	CMOVQCS R13, DX
+	MOVQ    DX, SI
+	CMOVQCS AX, BX
+	MOVQ    R15, AX
+	CMOVQCS R14, AX
+
+	MOVQ    R8, R13; CMOVQCS R10, R8;  CMOVQCS R13, R10
+	MOVQ    R9, R14; CMOVQCS R11, R9;  CMOVQCS R14, R11
+	SUBQ    R10, R8
+	SUBQ    R11, R9
+
+	// TZCNTQ writes CX (never touched by R8/R9 swap, avoiding false dep on CX!)
+	TZCNTQ  R15, CX
+	SUBQ    CX, R12
+	JLE     bgcd_inner_clamp
+	SHRXQ   CX, AX, AX
+	SHRXQ   CX, SI, SI
+	SHLXQ   CX, R10, R10
+	SHLXQ   CX, R11, R11
+	JMP     bgcd_inner_loop
+
+bgcd_inner_clamp:
+	ADDQ    R12, CX
+	SHLXQ   CX, R10, R10
+	SHLXQ   CX, R11, R11
+	XORQ    R12, R12
+
+bgcd_inner_done:
+	MOVQ R8, 128(SP)
+	MOVQ R9, 136(SP)
+	MOVQ R10, 144(SP)
+	MOVQ R11, 152(SP)
+	MOVQ $62, CX
+	SUBQ R12, CX
+	MOVQ CX, 168(SP)
+
+	// Dispatch limb-specialized AB_LINCOMB (4, 3, or 2 limbs)
+	MOVQ 184(SP), AX
+	CMPQ AX, $2
+	JEQ  bgcd_ab3
+	JL   bgcd_ab2
+
+	AB_LINCOMB(128, 136, 192, 176)
+	AB_LINCOMB(144, 152, 32,  184)
+	JMP  bgcd_ab_copy
+
+bgcd_ab3:
+	AB_LINCOMB3(128, 136, 192, 176)
+	AB_LINCOMB3(144, 152, 32,  184)
+	JMP  bgcd_ab_copy
+
+bgcd_ab2:
+	AB_LINCOMB2(128, 136, 192, 176)
+	AB_LINCOMB2(144, 152, 32,  184)
+
+bgcd_ab_copy:
+	MOVQ 192(SP), AX; MOVQ AX, 0(SP)
+	MOVQ 200(SP), AX; MOVQ AX, 8(SP)
+	MOVQ 208(SP), AX; MOVQ AX, 16(SP)
+	MOVQ 216(SP), AX; MOVQ AX, 24(SP)
+
+	// Update kTotal and dispatch fast signed UV updates for iterations 1..4
+	MOVQ 168(SP), CX
+	ADDQ CX, 160(SP)
+	MOVQ 224(SP), AX
+	CMPQ AX, $4
+	JGE  bgcd_uv_full
+	CMPQ AX, $2
+	JEQ  bgcd_uv_iter3
+	JG   bgcd_uv_iter4
+	TESTQ AX, AX
+	JNZ  bgcd_uv_iter2
+
+	// Iter 1 (u=1, v=0): signed 1-limb u' = f0_eff, v' = f1_eff (ZERO multiplications!)
+	MOVQ 176(SP), CX; NEGQ CX
+	MOVQ 128(SP), AX; XORQ CX, AX; SUBQ CX, AX
+	MOVQ AX, DX; SARQ $63, DX
+	MOVQ AX, 64(SP); MOVQ DX, 72(SP); MOVQ DX, 80(SP); MOVQ DX, 88(SP)
+	MOVQ 184(SP), CX; NEGQ CX
+	MOVQ 144(SP), AX; XORQ CX, AX; SUBQ CX, AX
+	MOVQ AX, DX; SARQ $63, DX
+	MOVQ AX, 96(SP); MOVQ DX, 104(SP); MOVQ DX, 112(SP); MOVQ DX, 120(SP)
+	MOVQ $1, 224(SP)
+	JMP  bgcd_outer
+
+bgcd_uv_iter2:
+	// Iter 2 (|u|,|v| <= 2^62): 4 signed IMULQs -> signed 2-limb |u'|,|v'| <= 2^124!
+	MOVQ 64(SP), SI
+	MOVQ 96(SP), DI
+	// u' = f0_eff * u + g0_eff * v
+	MOVQ 176(SP), CX; NEGQ CX
+	MOVQ 128(SP), AX; XORQ CX, AX; SUBQ CX, AX
+	IMULQ SI                     // (DX:AX) = f0_eff * u
+	MOVQ AX, R8; MOVQ DX, R9
+	MOVQ 136(SP), AX; XORQ CX, AX; SUBQ CX, AX
+	IMULQ DI                     // (DX:AX) = g0_eff * v
+	ADDQ AX, R8; ADCQ DX, R9
+	MOVQ R9, R10; SARQ $63, R10
+	// v' = f1_eff * u + g1_eff * v
+	MOVQ 184(SP), CX; NEGQ CX
+	MOVQ 144(SP), AX; XORQ CX, AX; SUBQ CX, AX
+	IMULQ SI
+	MOVQ AX, R11; MOVQ DX, R12
+	MOVQ 152(SP), AX; XORQ CX, AX; SUBQ CX, AX
+	IMULQ DI
+	ADDQ AX, R11; ADCQ DX, R12
+	MOVQ R12, R13; SARQ $63, R13
+	MOVQ R8, 64(SP);  MOVQ R9, 72(SP);   MOVQ R10, 80(SP); MOVQ R10, 88(SP)
+	MOVQ R11, 96(SP); MOVQ R12, 104(SP); MOVQ R13, 112(SP); MOVQ R13, 120(SP)
+	MOVQ $2, 224(SP)
+	JMP  bgcd_outer
+
+bgcd_uv_iter3:
+	// Iter 3 (|u|,|v| <= 2^124): 8 MULXQs -> signed 3-limb |u'|,|v'| <= 2^186!
+	UV_LINCOMB2(128, 136, 176, 192)
+	UV_LINCOMB2(144, 152, 184, 96)
+	MOVQ 192(SP), AX; MOVQ AX, 64(SP)
+	MOVQ 200(SP), AX; MOVQ AX, 72(SP)
+	MOVQ 208(SP), AX; MOVQ AX, 80(SP)
+	MOVQ 216(SP), AX; MOVQ AX, 88(SP)
+	MOVQ $3, 224(SP)
+	JMP  bgcd_outer
+
+bgcd_uv_iter4:
+	// Iter 4 (|u|,|v| <= 2^186): 12 MULXQs -> |u'|,|v'| <= 2^248 < p, wrapped to [0, 2p)!
+	UV_LINCOMB3(128, 136, 176, 192)
+	UV_LINCOMB3(144, 152, 184, 96)
+	MOVQ 192(SP), AX; MOVQ AX, 64(SP)
+	MOVQ 200(SP), AX; MOVQ AX, 72(SP)
+	MOVQ 208(SP), AX; MOVQ AX, 80(SP)
+	MOVQ 216(SP), AX; MOVQ AX, 88(SP)
+	MOVQ $4, 224(SP)
+	JMP  bgcd_outer
+
+bgcd_uv_full:
+	// Iter 5+: full modular 4-limb UV_LINCOMB in [0, 2p)
+	UV_LINCOMB(128, 136, 176, 192)
+	UV_LINCOMB(144, 152, 184, 96)
+	MOVQ 192(SP), AX; MOVQ AX, 64(SP)
+	MOVQ 200(SP), AX; MOVQ AX, 72(SP)
+	MOVQ 208(SP), AX; MOVQ AX, 80(SP)
+	MOVQ 216(SP), AX; MOVQ AX, 88(SP)
+	JMP  bgcd_outer
+
+bgcd_done:
+	// Final shift by s = kTotal & 63: v = (v + m*p) >> s where m = (v0 * pInv64) mod 2^s
+	MOVQ 96(SP), R8
+	MOVQ 104(SP), R9
+	MOVQ 112(SP), R10
+	MOVQ 120(SP), R11
+	CMPQ 224(SP), $4
+	JGE  bgcd_v_ready
+	MOVQ R11, DX; SARQ $63, DX; MOVQ $-38, AX; ANDQ DX, AX
+	ADDQ AX, R8; ADCQ DX, R9; ADCQ DX, R10; ADCQ DX, R11
+bgcd_v_ready:
+	MOVQ 160(SP), R13
+	MOVQ R13, CX
+	ANDQ $63, CX
+	JZ   bgcd_store
+
+	MOVQ  $0x86bca1af286bca1b, AX
+	IMULQ R8, AX
+	BZHIQ CX, AX, AX          // m = (v0 * pInv64) mod 2^s
+	MOVQ  AX, R12
+	SHRQ  $1, R12             // m >> 1
+	MOVQ  AX, DX
+	SHLQ  $63, DX             // m << 63
+	ADDQ  DX, R11
+	ADCQ  $0, R12
+	MOVQ  $19, DX
+	MULXQ AX, SI, DI          // (DI:SI) = 19 * m
+	SUBQ  SI, R8
+	SBBQ  DI, R9
+	SBBQ  $0, R10
+	SBBQ  $0, R11
+	SBBQ  $0, R12
+	SHRQ  CL, R9, R8
+	SHRQ  CL, R10, R9
+	SHRQ  CL, R11, R10
+	SHRQ  CL, R12, R11
+
+bgcd_store:
+	MOVQ out4+0(FP), DI
+	MOVQ R8, 0(DI)
+	MOVQ R9, 8(DI)
+	MOVQ R10, 16(DI)
+	MOVQ R11, 24(DI)
+	SHRQ $6, R13
+	MOVQ R13, ret+40(FP)
+	RET

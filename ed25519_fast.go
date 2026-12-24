@@ -44,7 +44,24 @@ func NewPreparedPublicKey(publicKey PublicKey) (*PreparedPublicKey, error) {
 
 // Verify verifies sig for message using the precomputed per-key tables.
 func (p *PreparedPublicKey) Verify(message, sig []byte) bool {
-	return p.VerifyWithOptions(message, sig, &Options{Hash: crypto.Hash(0)}) == nil
+	if len(sig) != SignatureSize || !isCanonicalScalarBytes(sig[32:]) {
+		return false
+	}
+	var hramDigest [sha512Size]byte
+	if len(message) <= 192 {
+		var buf [256]byte
+		copy(buf[:32], sig[:32])
+		copy(buf[32:64], p.pub[:])
+		copy(buf[64:], message)
+		hramDigest = sha512.Sum512(buf[:64+len(message)])
+	} else {
+		kh := sha512.New()
+		kh.Write(sig[:32])
+		kh.Write(p.pub[:])
+		kh.Write(message)
+		kh.Sum(hramDigest[:0])
+	}
+	return edwards25519.VerifyPreparedFast(sig[:32], sig[32:], &hramDigest, p.combA)
 }
 
 // VerifyWithOptions verifies sig for message with Ed25519/Ed25519ph/Ed25519ctx options
@@ -95,24 +112,27 @@ func (p *PreparedPublicKey) verifyWithDom(message, sig []byte, domPrefix, contex
 		return errors.New("ed25519: invalid signature")
 	}
 
-	kh := sha512.New()
-	if domPrefix != domPrefixPure {
-		kh.Write([]byte(domPrefix))
-		kh.Write([]byte{byte(len(context))})
-		kh.Write([]byte(context))
-	}
-	kh.Write(sig[:32])
-	kh.Write(p.pub[:])
-	kh.Write(message)
 	var hramDigest [sha512Size]byte
-	kh.Sum(hramDigest[:0])
-
-	var k edwards25519.Scalar
-	if _, err := k.SetUniformBytes(hramDigest[:]); err != nil {
-		panic("ed25519: internal error: setting scalar failed")
+	if domPrefix == domPrefixPure && len(message) <= 192 {
+		var buf [256]byte
+		copy(buf[:32], sig[:32])
+		copy(buf[32:64], p.pub[:])
+		copy(buf[64:], message)
+		hramDigest = sha512.Sum512(buf[:64+len(message)])
+	} else {
+		kh := sha512.New()
+		if domPrefix != domPrefixPure {
+			kh.Write([]byte(domPrefix))
+			kh.Write([]byte{byte(len(context))})
+			kh.Write([]byte(context))
+		}
+		kh.Write(sig[:32])
+		kh.Write(p.pub[:])
+		kh.Write(message)
+		kh.Sum(hramDigest[:0])
 	}
 
-	if !edwards25519.VerifyPreparedFast(sig[:32], sig[32:], &k, p.combA) {
+	if !edwards25519.VerifyPreparedFast(sig[:32], sig[32:], &hramDigest, p.combA) {
 		return errors.New("ed25519: invalid signature")
 	}
 	return nil

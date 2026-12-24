@@ -6,6 +6,28 @@ package field
 // SqrtM1 is 2^((p-1)/4), exported for batch decompression in edwards25519.
 var SqrtM1 = sqrtM1
 
+// IsZeroPublic reports whether v ≡ 0 (mod p) for public inputs without byte serialization.
+func (v *Element) IsZeroPublic() bool {
+	t := *v
+	t.reduce()
+	return (t.l0 | t.l1 | t.l2 | t.l3 | t.l4) == 0
+}
+
+// EqualPublic reports whether v ≡ u (mod p) for public inputs without byte serialization.
+func (v *Element) EqualPublic(u *Element) bool {
+	var diff Element
+	diff.Subtract(v, u)
+	diff.reduce()
+	return (diff.l0 | diff.l1 | diff.l2 | diff.l3 | diff.l4) == 0
+}
+
+// IsNegativePublic returns the low bit of canonical v for public inputs without byte serialization.
+func (v *Element) IsNegativePublic() int {
+	t := *v
+	t.reduce()
+	return int(t.l0 & 1)
+}
+
 // Fe4x holds four independent GF(2^255 - 19) field elements in 4 parallel lanes,
 // using radix-2^25.5 representation (10 limbs: 26, 25, 26, 25, 26, 25, 26, 25, 26, 25 bits).
 type Fe4x struct {

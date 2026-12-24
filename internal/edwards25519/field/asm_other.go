@@ -49,7 +49,7 @@ func CombAddAffine4x(X, Y, Z, T, qYpX, qYmX, qT2d *Fe4x) {
 	combAddAffine4xGeneric(X, Y, Z, T, qYpX, qYmX, qT2d)
 }
 func CombAddAffineBatch4x(*Fe4x, *Fe4x, *Fe4x, *Fe4x, *[4]*uint32, int, int) bool { return false }
-func ExtractSigned11Digits(uint64, uint64, uint64, uint64, *[6][4]uint16, *[6]uint8) bool {
+func ExtractSigned7Ptrs(uint64, uint64, uint64, uint64, *uint32, *[9][4]*uint32, *[9]uint8) bool {
 	return false
 }
 func EvalSignedPubCombAVX2(*Fe4x, *[4]*uint32, *uint8, int, *Fe4x, *Fe4x, *Fe4x, *Fe4x, int) bool {

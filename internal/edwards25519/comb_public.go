@@ -4,49 +4,61 @@
 package edwards25519
 
 import (
-	"github.com/wdvxdr1123/ed25519fast/internal/edwards25519/field"
 	"encoding/binary"
+	"math/bits"
 	"sync"
+
+	"github.com/wdvxdr1123/ed25519fast/internal/edwards25519/field"
 )
 
-// PUBLIC INPUTS ONLY — variable-time 4-column signed 11-tooth multi-comb
+// PUBLIC INPUTS ONLY — variable-time 4-column signed 7-tooth multi-comb
 // (Chapter 8 of anthropics/crypto-notes/000002-fast-p521-p384):
 //
-//   - Covers all 264 bits with 4 columns * 6 tables * 11 teeth (no point halving,
-//     100% exact even for arbitrary public keys with 8-torsion components!).
-//   - Any odd 256-bit scalar x' has exact signed-bit expansion
-//     x' = sum_{j=0}^{263} (2*b_j - 1) * 2^j with b = (x' >> 1) | (1 << 263).
-//     If x is even, we evaluate x' = x + 1 and add the precomputed parity fixup -P.
-//   - Each table has 2^10 = 1024 affineEntry10 entries (120 bytes/entry).
-//   - Uses BMI2 PEXTQ for ~12 ns digit extraction and a single fused AVX2 assembly
-//     call (evalSignedPubCombAVX2) for all additions, transpose, and column combine:
-//       * EvalColumns ([vS]B): only 5 parallel 4-lane affine additions!
-//       * DoublePublicCombMult ([S]B + [k](-A)): only 11 parallel 4-lane affine additions!
+//   - Covers bits 0..251 with 4 columns * 9 tables * 7 teeth (no point halving,
+//     100% exact even for arbitrary public keys with 8-torsion components; the
+//     2^-127 edge case 2^252 <= scalar < l adds precomputed [2^252]P).
+//   - Any odd 252-bit scalar x' has exact signed-bit expansion
+//     x' = sum_{j=0}^{251} (2*b_j - 1) * 2^j with b = (x' >> 1) | (1 << 251).
+//     For prime-order points (B and prime-order A), even scalars >= 2^128 are
+//     rewritten as -[l - x]P (guaranteed odd and < 2^252) with zero parity fixup!
+//   - Each table has 2^6 = 64 cache-line-aligned 128-byte affineEntry10 entries
+//     (72 KiB/key — 10x smaller and ~9x faster to build than 11-tooth 720 KiB tables).
+//   - Uses 32-bit BMI2 PEXTL (extractSigned7PtrsBMI2) with SHLQ $7 pointer indexing
+//     and a single fused AVX2 call (evalSignedPubCombAVX2) with 256-bit gather,
+//     pointer-swap sign handling, and 2-carry comb addition.
 //
 // Never use PublicComb on secret scalars; secret paths use constant-time comb.go.
 
 const (
-	pubCombTables  = 6
-	pubCombTeeth   = 11
-	pubCombEntries = 1 << (pubCombTeeth - 1) // 1024 signed entries
+	pubCombTables  = 9
+	pubCombTeeth   = 7
+	pubCombEntries = 1 << (pubCombTeeth - 1) // 64 signed entries (72 KiB total, 128B aligned)
 )
 
 // affineEntry10 stores a single affineCached point (Y+X, Y-X, 2dXY) in 10
-// radix-2^25.5 uint32 limbs each (120 bytes total).
+// radix-2^25.5 uint32 limbs each, padded to 128 bytes (exact 2 cache lines).
+// Offsets: ypX [0..39], pad [40..47], ymX [48..87], t2d [88..127] — zero
+// 128-bit load cache-line splits across all 3 coordinates and SHLQ $7 indexing.
 type affineEntry10 struct {
 	ypX [10]uint32
+	_   [2]uint32
 	ymX [10]uint32
 	t2d [10]uint32
 }
 
-// PublicComb holds precomputed public signed 11-tooth comb tables for a PUBLIC point P.
+// PublicComb holds precomputed public signed 7-tooth comb tables for a PUBLIC point P.
 type PublicComb struct {
 	tables   [pubCombTables][pubCombEntries]affineEntry10
 	negP     Point      // -P (for parity fixup when scalar is even)
 	negPCach field.Fe4x // projCached4x(-P)
+	// p252Cach = projCached4x([2^252]P) for the 2^-127 edge case 2^252 <= scalar < l.
+	p252Cach field.Fe4x
 	// For PreparedPublicKey ([S]B + [k](-A)): precomputed parity fixups for (S even, k even)
 	// fixupBoth = projCached4x(-B + (-P)) = projCached4x(-B + A) when P = -A.
 	fixupWithB field.Fe4x
+	// primeOrder is true iff [l]P == identity (true for all prime-order public keys),
+	// allowing even k to be rewritten as -[l - k]P with zero parity fixup addition!
+	primeOrder bool
 }
 
 var (
@@ -75,7 +87,7 @@ func GetPublicBaseComb() *PublicComb {
 	return pubBaseComb
 }
 
-// NewPublicComb builds a 4-column, 6-table, signed 11-tooth public comb for PUBLIC point p
+// NewPublicComb builds a 4-column, 9-table, signed 7-tooth public comb for PUBLIC point p
 // using 4-lane AVX2 construction and a single 4-lane Montgomery batch inversion (1 InvertPublic).
 func NewPublicComb(p *Point) *PublicComb {
 	initPubConsts()
@@ -89,7 +101,7 @@ func NewPublicComb(p *Point) *PublicComb {
 	both.Add(&negB, &pc.negP)
 	pointToProjCached4x(&both, &pc.fixupWithB)
 
-	// Generate 66 teeth: teeth[v] = [2^(4*v)] p for v = 0..65.
+	// Generate 63 teeth: teeth[v] = [2^(4*v)] p for v = 0..62, plus [2^252]p.
 	cur := *p
 	var teeth [pubCombTables * pubCombTeeth]Point
 	for v := range len(teeth) {
@@ -98,6 +110,7 @@ func NewPublicComb(p *Point) *PublicComb {
 			cur.Add(&cur, &cur)
 		}
 	}
+	pointToProjCached4x(&cur, &pc.p252Cach)
 
 	// Convert all 66 teeth to affine (Z = 1) via one batch inversion (1 InvertPublic).
 	var tPref [pubCombTables * pubCombTeeth]field.Element
@@ -121,8 +134,8 @@ func NewPublicComb(p *Point) *PublicComb {
 		teeth[i].t.Multiply(&teeth[i].x, &teeth[i].y)
 	}
 
-	// Build all 6 tables (6 * 1024 = 6144 points = 1536 4-lane groups) in 4-lane AVX2!
-	const groupsPerTable = pubCombEntries / 4 // 256
+	// Build all 9 tables (9 * 64 = 576 points = 144 4-lane groups) in 4-lane AVX2!
+	const groupsPerTable = pubCombEntries / 4 // 16
 	const totalG = pubCombTables * groupsPerTable
 
 	tX := make([]field.Fe4x, totalG)
@@ -202,7 +215,53 @@ func NewPublicComb(p *Point) *PublicComb {
 		}
 	}
 
+	// Check once whether [l]p == identity (~1.5 us using the comb we just built!).
+	// Since l = 2^252 + l_lo (l_lo odd < 2^125), [l]p = [l_lo]p + [2^252]p.
+	pc.primeOrder = pc.checkPrimeOrder()
+
 	return pc
+}
+
+func (pc *PublicComb) checkPrimeOrder() bool {
+	const l0, l1 uint64 = 0x5812631a5cf5d3ed, 0x14def9dea2f79cd6
+	if field.HasAVX2 {
+		var ptrs [pubCombTables][4]*uint32
+		var signs [pubCombTables]uint8
+		if !field.ExtractSigned7Ptrs(l0, l1, 0, 0, &pc.tables[0][0].ypX[0], &ptrs, &signs) {
+			var idx [pubCombTables][4]uint16
+			extractSigned7Digits(l0, l1, 0, 0, &idx, &signs)
+			for m := range pubCombTables {
+				ptrs[m] = [4]*uint32{
+					&pc.tables[m][idx[m][0]].ypX[0],
+					&pc.tables[m][idx[m][1]].ypX[0],
+					&pc.tables[m][idx[m][2]].ypX[0],
+					&pc.tables[m][idx[m][3]].ypX[0],
+				}
+			}
+		}
+		var R field.Fe4x
+		field.EvalSignedPubCombAVX2(&R, &ptrs[0], &signs[0], pubCombTables,
+			&pubD2Four, &pubFourFour, getProjCachedMult4(), &pc.p252Cach, 1)
+		return isIdentity4x(&R)
+	}
+	var lBytes [32]byte
+	binary.LittleEndian.PutUint64(lBytes[0:8], l0)
+	binary.LittleEndian.PutUint64(lBytes[8:16], l1)
+	var sc Scalar
+	_, _ = sc.SetCanonicalBytes(lBytes[:])
+	var c0, c1, c2, c3 field.Fe4x
+	pc.EvalColumns(&sc, &c0, &c1, &c2, &c3)
+	var R field.Fe4x
+	R.Pack4(&identity.x, &identity.y, &identity.z, &identity.t)
+	field.PointAdd4x(&R, &R, &c3)
+	field.PointDoubleN4x(&R, 1)
+	field.PointAdd4x(&R, &R, &c2)
+	field.PointDoubleN4x(&R, 1)
+	field.PointAdd4x(&R, &R, &c1)
+	field.PointDoubleN4x(&R, 1)
+	field.PointAdd4x(&R, &R, &c0)
+	field.PointAdd4x(&R, &R, &pc.p252Cach)
+	return isIdentity4x(&R)
 }
 
 // batchToAffine4x converts n 4-lane Extended Edwards points (tX, tY, tZ) into
@@ -258,44 +317,40 @@ func batchToAffine4x(tX, tY, tZ, prefix, outYpX, outYmX, outT2d, outNegT2d []fie
 	}
 }
 
-// extractSigned11Digits extracts 6 tables x 4 columns of signed 11-tooth indices
-// (0..1023) and 4-bit sign masks from an ODD 256-bit scalar (w0..w3).
-func extractSigned11Digits(w0, w1, w2, w3 uint64, outIdx *[pubCombTables][4]uint16, outSign *[pubCombTables]uint8) {
-	if field.ExtractSigned11Digits(w0, w1, w2, w3, outIdx, outSign) {
-		return
-	}
+// extractSigned7Digits extracts 9 tables x 4 columns of signed 7-tooth indices
+// (0..63) and 4-bit sign masks from an ODD 252-bit scalar (w0..w3 < 2^252).
+func extractSigned7Digits(w0, w1, w2, w3 uint64, outIdx *[pubCombTables][4]uint16, outSign *[pubCombTables]uint8) {
 	b0 := (w0 >> 1) | (w1 << 63)
 	b1 := (w1 >> 1) | (w2 << 63)
 	b2 := (w2 >> 1) | (w3 << 63)
-	b3 := w3 >> 1
+	b3 := (w3 >> 1) | (uint64(1) << 59)
 
-	chunks := [pubCombTables]uint64{
-		b0,
-		(b0 >> 44) | (b1 << 20),
-		(b1 >> 24) | (b2 << 40),
-		b2 >> 4,
-		(b2 >> 48) | (b3 << 16),
-		(b3 >> 28) | (uint64(1) << 43),
+	chunks := [pubCombTables]uint32{
+		uint32(b0),
+		uint32(b0 >> 28),
+		uint32((b0 >> 56) | (b1 << 8)),
+		uint32(b1 >> 20),
+		uint32((b1 >> 48) | (b2 << 16)),
+		uint32(b2 >> 12),
+		uint32((b2 >> 40) | (b3 << 24)),
+		uint32(b3 >> 4),
+		uint32(b3 >> 32),
 	}
 	for m, ch := range chunks {
 		var sm uint8
 		for j := range uint(4) {
 			wj := ch >> j
-			bits11 := (wj & 1) |
+			bits7 := (wj & 1) |
 				((wj >> 3) & 2) |
 				((wj >> 6) & 4) |
 				((wj >> 9) & 8) |
 				((wj >> 12) & 16) |
 				((wj >> 15) & 32) |
-				((wj >> 18) & 64) |
-				((wj >> 21) & 128) |
-				((wj >> 24) & 256) |
-				((wj >> 27) & 512) |
-				((wj >> 30) & 1024)
-			neg := ((bits11 >> 10) ^ 1) & 1
+				((wj >> 18) & 64)
+			neg := ((bits7 >> 6) ^ 1) & 1
 			sm |= uint8(neg << j)
-			mask := -neg
-			outIdx[m][j] = uint16((bits11 ^ mask) & 0x3ff)
+			mask := uint32(-int32(neg))
+			outIdx[m][j] = uint16((bits7 ^ mask) & 0x3f)
 		}
 		outSign[m] = sm
 	}
@@ -336,31 +391,47 @@ func (pc *PublicComb) EvalColumns(k *Scalar, c0, c1, c2, c3 *field.Fe4x) {
 
 	var fixup *field.Fe4x
 	if w0&1 == 0 {
-		// Scalar is even: increment to odd (k < l < 2^253 => w0+1 never overflows w0=2^64-1 when even!)
 		w0 |= 1
 		fixup = &pc.negPCach
 	}
-
-	var idx [pubCombTables][4]uint16
-	var signs [pubCombTables]uint8
-	extractSigned11Digits(w0, w1, w2, w3, &idx, &signs)
+	highBit := w3 >= (1 << 60)
+	if highBit {
+		w3 &= (1 << 60) - 1
+	}
 
 	if field.HasAVX2 {
 		var ptrs [pubCombTables][4]*uint32
-		for m := range pubCombTables {
-			ptrs[m] = [4]*uint32{
-				&pc.tables[m][idx[m][0]].ypX[0],
-				&pc.tables[m][idx[m][1]].ypX[0],
-				&pc.tables[m][idx[m][2]].ypX[0],
-				&pc.tables[m][idx[m][3]].ypX[0],
+		var signs [pubCombTables]uint8
+		if !field.ExtractSigned7Ptrs(w0, w1, w2, w3, &pc.tables[0][0].ypX[0], &ptrs, &signs) {
+			var idx [pubCombTables][4]uint16
+			extractSigned7Digits(w0, w1, w2, w3, &idx, &signs)
+			for m := range pubCombTables {
+				ptrs[m] = [4]*uint32{
+					&pc.tables[m][idx[m][0]].ypX[0],
+					&pc.tables[m][idx[m][1]].ypX[0],
+					&pc.tables[m][idx[m][2]].ypX[0],
+					&pc.tables[m][idx[m][3]].ypX[0],
+				}
 			}
 		}
 		var outCols [4]field.Fe4x
 		field.EvalSignedPubCombAVX2(&outCols[0], &ptrs[0], &signs[0], pubCombTables,
 			&pubD2Four, &pubFourFour, getProjCachedMult4(), fixup, 0)
 		*c0, *c1, *c2, *c3 = outCols[0], outCols[1], outCols[2], outCols[3]
+		if highBit {
+			// Rare 2^-127 case: add [2^252]P to column 0.
+			var c0Ext field.Fe4x
+			c0Ext.Pack4(&identity.x, &identity.y, &identity.z, &identity.t)
+			field.PointAdd4x(&c0Ext, &c0Ext, c0)
+			field.PointAdd4x(&c0Ext, &c0Ext, &pc.p252Cach)
+			field.PointToProjCached4x(c0, &c0Ext, getProjCachedMult4())
+		}
 		return
 	}
+
+	var idx [pubCombTables][4]uint16
+	var signs [pubCombTables]uint8
+	extractSigned7Digits(w0, w1, w2, w3, &idx, &signs)
 
 	var X, Y, Z, T, qYpX, qYmX, qT2d, dx, dy field.Fe4x
 	gatherSignedTable4x(&pc.tables[0], idx[0], signs[0], &qYpX, &qYmX, &qT2d)
@@ -383,21 +454,125 @@ func (pc *PublicComb) EvalColumns(k *Scalar, c0, c1, c2, c3 *field.Fe4x) {
 	cT2d.Mul(&T, &pubD2Four)
 	transpose4x4Point(&cYpX, &cYmX, &cZ2, &cT2d, c0, c1, c2, c3)
 
-	if fixup != nil {
+	if fixup != nil || highBit {
 		var c0Ext field.Fe4x
 		for i := range 10 {
 			c0Ext.L[i] = [4]uint64{X.L[i][0], Y.L[i][0], Z.L[i][0], T.L[i][0]}
 		}
-		field.PointAdd4x(&c0Ext, &c0Ext, fixup)
+		if fixup != nil {
+			field.PointAdd4x(&c0Ext, &c0Ext, fixup)
+		}
+		if highBit {
+			field.PointAdd4x(&c0Ext, &c0Ext, &pc.p252Cach)
+		}
 		field.PointToProjCached4x(c0, &c0Ext, getProjCachedMult4())
 	}
 }
 
+// reduceScalar512Public reduces a 64-byte little-endian PUBLIC hash h modulo
+// l = 2^252 + 27742317777372353535851937790883648493 directly into 4 canonical
+// uint64 words (< l), avoiding 6 Montgomery multiplications (~15 ns vs ~300 ns).
+func reduceScalar512Public(h *[64]byte) (r0, r1, r2, r3 uint64) {
+	s0 := binary.LittleEndian.Uint64(h[0:8])
+	s1 := binary.LittleEndian.Uint64(h[8:16])
+	s2 := binary.LittleEndian.Uint64(h[16:24])
+	s3 := binary.LittleEndian.Uint64(h[24:32])
+	b0 := binary.LittleEndian.Uint64(h[32:40])
+	b1 := binary.LittleEndian.Uint64(h[40:48])
+	b2 := binary.LittleEndian.Uint64(h[48:56])
+	b3 := binary.LittleEndian.Uint64(h[56:64])
+
+	const (
+		k10, k11, k12, k13 uint64 = 0xd6ec31748d98951d, 0xc6ef5bf4737dcf70, 0xfffffffffffffffe, 0x0fffffffffffffff
+		k20, k21, k22, k23 uint64 = 0x39822129a02a6271, 0xb64a7f435e4fdd95, 0x7ed9ce5a30a2c131, 0x02106215d086329a
+		l0, l1, l2, l3     uint64 = 0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0x0000000000000000, 0x1000000000000000
+	)
+
+	var s4, s5 uint64
+	var hi, lo, c, c2, p1, p2, p3 uint64
+
+	// s += (b0 + 2^64*b1) * k1
+	hi, lo = bits.Mul64(b0, k10); s0, c = bits.Add64(s0, lo, 0); p1 = hi
+	hi, lo = bits.Mul64(b0, k11); lo, c2 = bits.Add64(lo, p1, 0); s1, c = bits.Add64(s1, lo, c); p2 = hi + c2
+	hi, lo = bits.Mul64(b0, k12); lo, c2 = bits.Add64(lo, p2, 0); s2, c = bits.Add64(s2, lo, c); p3 = hi + c2
+	hi, lo = bits.Mul64(b0, k13); lo, c2 = bits.Add64(lo, p3, 0); s3, c = bits.Add64(s3, lo, c)
+	s4, c = bits.Add64(s4, hi+c2, c); s5 += c
+
+	hi, lo = bits.Mul64(b1, k10); s1, c = bits.Add64(s1, lo, 0); p1 = hi
+	hi, lo = bits.Mul64(b1, k11); lo, c2 = bits.Add64(lo, p1, 0); s2, c = bits.Add64(s2, lo, c); p2 = hi + c2
+	hi, lo = bits.Mul64(b1, k12); lo, c2 = bits.Add64(lo, p2, 0); s3, c = bits.Add64(s3, lo, c); p3 = hi + c2
+	hi, lo = bits.Mul64(b1, k13); lo, c2 = bits.Add64(lo, p3, 0); s4, c = bits.Add64(s4, lo, c)
+	s5 += hi + c2 + c
+
+	// s += (b2 + 2^64*b3) * k2
+	hi, lo = bits.Mul64(b2, k20); s0, c = bits.Add64(s0, lo, 0); p1 = hi
+	hi, lo = bits.Mul64(b2, k21); lo, c2 = bits.Add64(lo, p1, 0); s1, c = bits.Add64(s1, lo, c); p2 = hi + c2
+	hi, lo = bits.Mul64(b2, k22); lo, c2 = bits.Add64(lo, p2, 0); s2, c = bits.Add64(s2, lo, c); p3 = hi + c2
+	hi, lo = bits.Mul64(b2, k23); lo, c2 = bits.Add64(lo, p3, 0); s3, c = bits.Add64(s3, lo, c)
+	s4, c = bits.Add64(s4, hi+c2, c); s5 += c
+
+	hi, lo = bits.Mul64(b3, k20); s1, c = bits.Add64(s1, lo, 0); p1 = hi
+	hi, lo = bits.Mul64(b3, k21); lo, c2 = bits.Add64(lo, p1, 0); s2, c = bits.Add64(s2, lo, c); p2 = hi + c2
+	hi, lo = bits.Mul64(b3, k22); lo, c2 = bits.Add64(lo, p2, 0); s3, c = bits.Add64(s3, lo, c); p3 = hi + c2
+	hi, lo = bits.Mul64(b3, k23); lo, c2 = bits.Add64(lo, p3, 0); s4, c = bits.Add64(s4, lo, c)
+	s5 += hi + c2 + c
+
+	hi0 := (s3 >> 60) | (s4 << 4)
+	hi1 := (s4 >> 60) | (s5 << 4)
+	hi2 := s5 >> 60
+
+	top := (hi1 >> 60) | (hi2 << 4)
+	sub := (21*(top+1) + 255) >> 8
+	var q0, q1, q2 uint64
+	if hi2 != 0 || hi1 != 0 || hi0 >= sub {
+		var borrow uint64
+		q0, borrow = bits.Sub64(hi0, sub, 0)
+		q1, borrow = bits.Sub64(hi1, 0, borrow)
+		q2, _ = bits.Sub64(hi2, 0, borrow)
+	}
+
+	h00, m00 := bits.Mul64(q0, l0)
+	h01, m01 := bits.Mul64(q0, l1)
+	h10, m10 := bits.Mul64(q1, l0)
+	h11, m11 := bits.Mul64(q1, l1)
+
+	ql0 := m00
+	t1, c1 := bits.Add64(h00, m01, 0)
+	ql1, c2 := bits.Add64(t1, m10, 0)
+	t2, c3 := bits.Add64(h01, h10, c1)
+	ql2, c4 := bits.Add64(t2, m11, c2)
+	ql3 := h11 + c3 + c4
+	if q2 != 0 {
+		var cc uint64
+		ql2, cc = bits.Add64(ql2, l0, 0)
+		ql3 += l1 + cc
+	}
+	ql3 += q0 << 60
+
+	var b uint64
+	r0, b = bits.Sub64(s0, ql0, 0)
+	r1, b = bits.Sub64(s1, ql1, b)
+	r2, b = bits.Sub64(s2, ql2, b)
+	r3, _ = bits.Sub64(s3, ql3, b)
+
+	for range 2 {
+		d0, br := bits.Sub64(r0, l0, 0)
+		d1, br := bits.Sub64(r1, l1, br)
+		d2, br := bits.Sub64(r2, l2, br)
+		d3, br := bits.Sub64(r3, l3, br)
+		if br != 0 {
+			break
+		}
+		r0, r1, r2, r3 = d0, d1, d2, d3
+	}
+	return r0, r1, r2, r3
+}
+
 // VerifyPreparedFast checks [S]B + [k](-A) == R for PUBLIC inputs directly from
-// raw canonical S bytes (skipping S's Montgomery round-trip!) and checks
-// canonical R + projective Y == y_target*Z before invoking InvertPublic for the
-// x-coordinate sign bit (fast-rejecting invalid signatures with zero inversions!).
-func VerifyPreparedFast(sigRBytes, sigSBytes []byte, k *Scalar, combA *PublicComb) bool {
+// raw canonical S bytes and the 64-byte SHA-512 challenge digest (skipping both
+// S and k Montgomery round-trips!) and checks canonical R + projective Y == y_target*Z
+// before invoking InvertPublic for the x-coordinate sign bit.
+func VerifyPreparedFast(sigRBytes, sigSBytes []byte, hramDigest *[64]byte, combA *PublicComb) bool {
 	if !isCanonicalFieldBytes(sigRBytes) {
 		return false
 	}
@@ -406,44 +581,73 @@ func VerifyPreparedFast(sigRBytes, sigSBytes []byte, k *Scalar, combA *PublicCom
 		return false
 	}
 
-	var R Point
-	R.doublePublicCombMultBytes(sigSBytes, GetPublicBaseComb(), k.Bytes(), combA)
+	sw0 := binary.LittleEndian.Uint64(sigSBytes[0:8])
+	sw1 := binary.LittleEndian.Uint64(sigSBytes[8:16])
+	sw2 := binary.LittleEndian.Uint64(sigSBytes[16:24])
+	sw3 := binary.LittleEndian.Uint64(sigSBytes[24:32])
+	kw0, kw1, kw2, kw3 := reduceScalar512Public(hramDigest)
+
+	var rx, ry, rz field.Element
+	doublePublicCombMultXYZ(&rx, &ry, &rz, sw0, sw1, sw2, sw3, GetPublicBaseComb(), kw0, kw1, kw2, kw3, combA)
 
 	// Projective Y check: Y ≡ y_target * Z (mod p) — rejects invalid sigs in 9 ns with 0 inversions!
 	var yZ field.Element
-	yZ.Multiply(&yTarget, &R.z)
-	if R.y.Equal(&yZ) != 1 {
+	yZ.Multiply(&yTarget, &rz)
+	if !ry.EqualPublic(&yZ) {
 		return false
 	}
 
-	// Check x sign bit: if X == 0, canonical x is 0 (sign bit MUST be 0, zero inversions!).
+	// Check x sign bit: x = rx / rz mod p (when rx == 0, x == 0 => IsNegativePublic() == 0).
 	wantSign := int(sigRBytes[31] >> 7)
-	var zeroFe field.Element
-	if R.x.Equal(&zeroFe) == 1 {
-		return wantSign == 0
-	}
-
 	var zInv, x field.Element
-	zInv.InvertPublic(&R.z)
-	x.Multiply(&R.x, &zInv)
-	return x.IsNegative() == wantSign
+	zInv.InvertPublic(&rz)
+	x.Multiply(&rx, &zInv)
+	return x.IsNegativePublic() == wantSign
 }
 
-func (v *Point) doublePublicCombMultBytes(sb []byte, combB *PublicComb, kb []byte, combA *PublicComb) *Point {
-	sw0 := binary.LittleEndian.Uint64(sb[0:8])
-	sw1 := binary.LittleEndian.Uint64(sb[8:16])
-	sw2 := binary.LittleEndian.Uint64(sb[16:24])
-	sw3 := binary.LittleEndian.Uint64(sb[24:32])
-
-	kw0 := binary.LittleEndian.Uint64(kb[0:8])
-	kw1 := binary.LittleEndian.Uint64(kb[8:16])
-	kw2 := binary.LittleEndian.Uint64(kb[16:24])
-	kw3 := binary.LittleEndian.Uint64(kb[24:32])
-
+func doublePublicCombMultXYZ(rx, ry, rz *field.Element, sw0, sw1, sw2, sw3 uint64, combB *PublicComb, kw0, kw1, kw2, kw3 uint64, combA *PublicComb) {
+	const (
+		l0, l1, l2, l3 uint64 = 0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0x0000000000000000, 0x1000000000000000
+	)
+	// Since B (and any prime-order A) has exact prime order l (odd), when a scalar
+	// is even and >= 2^128 we rewrite [x]P = -[l - x]P where l - x is guaranteed
+	// odd and < 2^252, eliminating the parity fixup addition by XORing sign masks with 0x0f!
+	var sNeg, kNeg bool
 	sEven := (sw0 & 1) == 0
+	if sEven && (sw2|sw3) != 0 {
+		var br uint64
+		sw0, br = bits.Sub64(l0, sw0, 0)
+		sw1, br = bits.Sub64(l1, sw1, br)
+		sw2, br = bits.Sub64(l2, sw2, br)
+		sw3, _ = bits.Sub64(l3, sw3, br)
+		sEven = false
+		sNeg = true
+	}
 	kEven := (kw0 & 1) == 0
+	if kEven && combA.primeOrder && (kw2|kw3) != 0 {
+		var br uint64
+		kw0, br = bits.Sub64(l0, kw0, 0)
+		kw1, br = bits.Sub64(l1, kw1, br)
+		kw2, br = bits.Sub64(l2, kw2, br)
+		kw3, _ = bits.Sub64(l3, kw3, br)
+		kEven = false
+		kNeg = true
+	}
 	sw0 |= 1
 	kw0 |= 1
+
+	// Rare 2^-127 edge case: scalar in [2^252, l).
+	var sHigh, kHigh bool
+	if (sw3 | kw3) >= (1 << 60) {
+		if sw3 >= (1 << 60) {
+			sw3 &= (1 << 60) - 1
+			sHigh = true
+		}
+		if kw3 >= (1 << 60) {
+			kw3 &= (1 << 60) - 1
+			kHigh = true
+		}
+	}
 
 	var fixup *field.Fe4x
 	switch {
@@ -455,35 +659,67 @@ func (v *Point) doublePublicCombMultBytes(sb []byte, combB *PublicComb, kb []byt
 		fixup = &combA.negPCach
 	}
 
-	var idxB, idxA [pubCombTables][4]uint16
-	var signsB, signsA [pubCombTables]uint8
-	extractSigned11Digits(sw0, sw1, sw2, sw3, &idxB, &signsB)
-	extractSigned11Digits(kw0, kw1, kw2, kw3, &idxA, &signsA)
-
 	if field.HasAVX2 {
 		var ptrs [2 * pubCombTables][4]*uint32
 		var signs [2 * pubCombTables]uint8
-		for m := range pubCombTables {
-			ptrs[m] = [4]*uint32{
-				&combB.tables[m][idxB[m][0]].ypX[0],
-				&combB.tables[m][idxB[m][1]].ypX[0],
-				&combB.tables[m][idxB[m][2]].ypX[0],
-				&combB.tables[m][idxB[m][3]].ypX[0],
+		if !field.ExtractSigned7Ptrs(sw0, sw1, sw2, sw3, &combB.tables[0][0].ypX[0], (*[pubCombTables][4]*uint32)(ptrs[0:pubCombTables]), (*[pubCombTables]uint8)(signs[0:pubCombTables])) ||
+			!field.ExtractSigned7Ptrs(kw0, kw1, kw2, kw3, &combA.tables[0][0].ypX[0], (*[pubCombTables][4]*uint32)(ptrs[pubCombTables:2*pubCombTables]), (*[pubCombTables]uint8)(signs[pubCombTables:2*pubCombTables])) {
+			var idxB, idxA [pubCombTables][4]uint16
+			extractSigned7Digits(sw0, sw1, sw2, sw3, &idxB, (*[pubCombTables]uint8)(signs[0:pubCombTables]))
+			extractSigned7Digits(kw0, kw1, kw2, kw3, &idxA, (*[pubCombTables]uint8)(signs[pubCombTables:2*pubCombTables]))
+			for m := range pubCombTables {
+				ptrs[m] = [4]*uint32{
+					&combB.tables[m][idxB[m][0]].ypX[0],
+					&combB.tables[m][idxB[m][1]].ypX[0],
+					&combB.tables[m][idxB[m][2]].ypX[0],
+					&combB.tables[m][idxB[m][3]].ypX[0],
+				}
+				ptrs[pubCombTables+m] = [4]*uint32{
+					&combA.tables[m][idxA[m][0]].ypX[0],
+					&combA.tables[m][idxA[m][1]].ypX[0],
+					&combA.tables[m][idxA[m][2]].ypX[0],
+					&combA.tables[m][idxA[m][3]].ypX[0],
+				}
 			}
-			signs[m] = signsB[m]
-			ptrs[pubCombTables+m] = [4]*uint32{
-				&combA.tables[m][idxA[m][0]].ypX[0],
-				&combA.tables[m][idxA[m][1]].ypX[0],
-				&combA.tables[m][idxA[m][2]].ypX[0],
-				&combA.tables[m][idxA[m][3]].ypX[0],
+		}
+		if sNeg {
+			for m := range pubCombTables {
+				signs[m] ^= 0x0f
 			}
-			signs[pubCombTables+m] = signsA[m]
+		}
+		if kNeg {
+			for m := pubCombTables; m < 2*pubCombTables; m++ {
+				signs[m] ^= 0x0f
+			}
 		}
 		var R field.Fe4x
 		field.EvalSignedPubCombAVX2(&R, &ptrs[0], &signs[0], 2*pubCombTables,
 			&pubD2Four, &pubFourFour, getProjCachedMult4(), fixup, 1)
-		R.Unpack4(&v.x, &v.y, &v.z, &v.t)
-		return v
+		if sHigh {
+			field.PointAdd4x(&R, &R, &combB.p252Cach)
+		}
+		if kHigh {
+			field.PointAdd4x(&R, &R, &combA.p252Cach)
+		}
+		R.GetLane(0, rx)
+		R.GetLane(1, ry)
+		R.GetLane(2, rz)
+		return
+	}
+
+	var idxB, idxA [pubCombTables][4]uint16
+	var signsB, signsA [pubCombTables]uint8
+	extractSigned7Digits(sw0, sw1, sw2, sw3, &idxB, &signsB)
+	extractSigned7Digits(kw0, kw1, kw2, kw3, &idxA, &signsA)
+	if sNeg {
+		for m := range pubCombTables {
+			signsB[m] ^= 0x0f
+		}
+	}
+	if kNeg {
+		for m := range pubCombTables {
+			signsA[m] ^= 0x0f
+		}
 	}
 
 	var X, Y, Z, T, qYpX, qYmX, qT2d, dx, dy field.Fe4x
@@ -527,7 +763,14 @@ func (v *Point) doublePublicCombMultBytes(sb []byte, combB *PublicComb, kb []byt
 	if fixup != nil {
 		field.PointAdd4x(&R, &R, fixup)
 	}
+	if sHigh {
+		field.PointAdd4x(&R, &R, &combB.p252Cach)
+	}
+	if kHigh {
+		field.PointAdd4x(&R, &R, &combA.p252Cach)
+	}
 
-	R.Unpack4(&v.x, &v.y, &v.z, &v.t)
-	return v
+	R.GetLane(0, rx)
+	R.GetLane(1, ry)
+	R.GetLane(2, rz)
 }

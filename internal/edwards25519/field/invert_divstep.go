@@ -79,8 +79,31 @@ func extractLaneD30(v *Element, s *division30) {
 	v.l4 = ((d6 >> 24) | (d7 << 6) | (d8 << 36)) & maskLow51Bits
 }
 
-// InvertPublic sets v = 1/z mod p for PUBLIC inputs only (variable-time early
-// exit when g == 0 + scalar finish normalization). Never call on secret inputs.
+// inv2pow64[j] = 2^(-64*j) mod p for j = 0..15, used by feInvertPublicBGCD.
+var inv2pow64 = func() [16]Element {
+	var tbl [16]Element
+	tbl[0].One()
+	// 2^-1 mod p = (p + 1) / 2 = 2^254 - 9
+	inv2 := Element{
+		l0: maskLow51Bits - 9,
+		l1: maskLow51Bits,
+		l2: maskLow51Bits,
+		l3: maskLow51Bits,
+		l4: (1 << 50) - 1,
+	}
+	// inv2pow64[1] = (2^-1)^64 = inv2^(2^6)
+	tbl[1] = inv2
+	for range 6 {
+		tbl[1].Square(&tbl[1])
+	}
+	for j := 2; j < len(tbl); j++ {
+		tbl[j].Multiply(&tbl[j-1], &tbl[1])
+	}
+	return tbl
+}()
+
+// InvertPublic sets v = 1/z mod p for PUBLIC inputs only (variable-time binary
+// GCD on amd64). Never call on secret inputs.
 func (v *Element) InvertPublic(z *Element) *Element {
 	feInvertPublic(v, z)
 	return v

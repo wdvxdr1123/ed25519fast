@@ -50,6 +50,9 @@ func divide30(s *division30, passes, public int)
 //go:noescape
 func update30(s *division30, least uint64)
 
+//go:noescape
+func feInvertPublicBGCD(out4 *[4]uint64, a0, a1, a2, a3 uint64) uint64
+
 func feInvert(v, z *Element) {
 	if HasAVX2 && HasBMI1 && HasBMI2 {
 		feInvertAVX2(v, z)
@@ -59,8 +62,8 @@ func feInvert(v, z *Element) {
 }
 
 func feInvertPublic(v, z *Element) {
-	if HasAVX2 && HasBMI1 && HasBMI2 {
-		feInvertPublicAVX2(v, z)
+	if HasBMI1 && HasBMI2 {
+		feInvertPublicBGCDGo(v, z)
 		return
 	}
 	v.invertFermat(z)
@@ -86,28 +89,41 @@ func feInvertAVX2(v, z *Element) {
 	extractLaneD30(v, &s)
 }
 
-// feInvertPublicAVX2 implements variable-time public inversion with early exit
-// when g == 0, skipping the pending update30 when g == 0, and scalar normalization.
-func feInvertPublicAVX2(v, z *Element) {
+// feInvertPublicBGCDGo implements variable-time public inversion using 62-bit
+// Pornin binary GCD (feInvertPublicBGCD) with BMI1 TZCNTQ + BMI2 MULXQ.
+func feInvertPublicBGCDGo(v, z *Element) {
 	zz := *z
 	zz.reduce()
-	if zz.l0 == 0 && zz.l1 == 0 && zz.l2 == 0 && zz.l3 == 0 && zz.l4 == 0 {
+	a0 := zz.l0 | (zz.l1 << 51)
+	a1 := (zz.l1 >> 13) | (zz.l2 << 38)
+	a2 := (zz.l2 >> 26) | (zz.l3 << 25)
+	a3 := (zz.l3 >> 39) | (zz.l4 << 12)
+	if a0|a1|a2|a3 == 0 {
 		v.Zero()
 		return
 	}
 
-	s := initialDivision30
-	setLaneG30(&s, &zz)
-	divide30(&s, 29, 1)
+	var out4 [4]uint64
+	k64 := feInvertPublicBGCD(&out4, a0, a1, a2, a3)
 
-	var g uint64
-	for i := range 10 {
-		g |= s.x[i][1]
+	v0, v1, v2, v3 := out4[0], out4[1], out4[2], out4[3]
+	top := v3 >> 63
+	var r Element
+	r.l0 = (v0 & maskLow51Bits) + 19*top
+	r.l1 = ((v0 >> 51) | (v1 << 13)) & maskLow51Bits
+	r.l2 = ((v1 >> 38) | (v2 << 26)) & maskLow51Bits
+	r.l3 = ((v2 >> 25) | (v3 << 39)) & maskLow51Bits
+	r.l4 = (v3 >> 12) & maskLow51Bits
+
+	if k64 == 0 {
+		*v = r
+		return
 	}
-	if g != 0 {
-		update30(&s, 0)
+	for k64 >= 16 {
+		feMulBase(&r, &r, &inv2pow64[15])
+		k64 -= 15
 	}
-	finishPublic30(v, &s)
+	feMulBase(v, &r, &inv2pow64[k64])
 }
 
 // 4-lane AVX2 field, Edwards point, and comb kernels (fe4x_amd64.s, comb_amd64.s).
@@ -161,7 +177,7 @@ func combAddAffine4xAVX2(X, Y, Z, T, qYpX, qYmX, qT2d *Fe4x)
 func combAddAffineBatchAVX2(X, Y, Z, T *Fe4x, ptrs *[4]*uint32, count int, accStride int)
 
 //go:noescape
-func extractSigned11BMI2(w0, w1, w2, w3 uint64, outIdx *[6][4]uint16, outSign *[6]uint8)
+func extractSigned7PtrsBMI2(w0, w1, w2, w3 uint64, tblBase *uint32, outPtrs *[9][4]*uint32, outSign *[9]uint8)
 
 //go:noescape
 func evalSignedPubCombAVX2(out *Fe4x, ptrs *[4]*uint32, signs *uint8, count int, d2Four, fourFour, mult4, fixup *Fe4x, mode int)
@@ -297,9 +313,9 @@ func CombAddAffineBatch4x(X, Y, Z, T *Fe4x, ptrs *[4]*uint32, count int, accStri
 	return false
 }
 
-func ExtractSigned11Digits(w0, w1, w2, w3 uint64, outIdx *[6][4]uint16, outSign *[6]uint8) bool {
+func ExtractSigned7Ptrs(w0, w1, w2, w3 uint64, tblBase *uint32, outPtrs *[9][4]*uint32, outSign *[9]uint8) bool {
 	if HasBMI2 {
-		extractSigned11BMI2(w0, w1, w2, w3, outIdx, outSign)
+		extractSigned7PtrsBMI2(w0, w1, w2, w3, tblBase, outPtrs, outSign)
 		return true
 	}
 	return false

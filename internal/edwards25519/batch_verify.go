@@ -257,14 +257,14 @@ func addAffineBatchHelper(X, Y, Z, T *field.Fe4x, ptrs [][4]*uint32, stride int)
 }
 
 func gatherPtrs4x(p [4]*uint32, outYpX, outYmX, outT2d *field.Fe4x) {
-	e0 := (*[30]uint32)(ptrCastU32(p[0]))
-	e1 := (*[30]uint32)(ptrCastU32(p[1]))
-	e2 := (*[30]uint32)(ptrCastU32(p[2]))
-	e3 := (*[30]uint32)(ptrCastU32(p[3]))
+	e0 := (*affineEntry10)(ptrCastU32(p[0]))
+	e1 := (*affineEntry10)(ptrCastU32(p[1]))
+	e2 := (*affineEntry10)(ptrCastU32(p[2]))
+	e3 := (*affineEntry10)(ptrCastU32(p[3]))
 	for k := range 10 {
-		outYpX.L[k] = [4]uint64{uint64(e0[k]), uint64(e1[k]), uint64(e2[k]), uint64(e3[k])}
-		outYmX.L[k] = [4]uint64{uint64(e0[10+k]), uint64(e1[10+k]), uint64(e2[10+k]), uint64(e3[10+k])}
-		outT2d.L[k] = [4]uint64{uint64(e0[20+k]), uint64(e1[20+k]), uint64(e2[20+k]), uint64(e3[20+k])}
+		outYpX.L[k] = [4]uint64{uint64(e0.ypX[k]), uint64(e1.ypX[k]), uint64(e2.ypX[k]), uint64(e3.ypX[k])}
+		outYmX.L[k] = [4]uint64{uint64(e0.ymX[k]), uint64(e1.ymX[k]), uint64(e2.ymX[k]), uint64(e3.ymX[k])}
+		outT2d.L[k] = [4]uint64{uint64(e0.t2d[k]), uint64(e1.t2d[k]), uint64(e2.t2d[k]), uint64(e3.t2d[k])}
 	}
 }
 

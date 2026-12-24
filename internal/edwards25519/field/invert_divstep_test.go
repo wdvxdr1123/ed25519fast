@@ -55,3 +55,23 @@ func TestInvertDivstep(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkInvertPublic(b *testing.B) {
+	rng := rand.New(rand.NewPCG(42, 99))
+	var elems [256]Element
+	for i := range elems {
+		elems[i] = Element{
+			rng.Uint64() & maskLow51Bits,
+			rng.Uint64() & maskLow51Bits,
+			rng.Uint64() & maskLow51Bits,
+			rng.Uint64() & maskLow51Bits,
+			rng.Uint64() & maskLow51Bits,
+		}
+	}
+	var out Element
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out.InvertPublic(&elems[i&255])
+	}
+	_ = out
+}

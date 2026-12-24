@@ -205,7 +205,7 @@ scan_swap_loop:
 	VPSRLQ $25, Y2, Y14; VPAND Y11, Y2, Y2; VPADDQ Y14, Y8, Y8; \
 	VPSRLQ $25, Y3, Y15; VPAND Y11, Y3, Y3; VPADDQ Y15, Y9, Y9; \
 	VPSRLQ $25, Y4, Y12; VPAND Y11, Y4, Y4; \
-	VPSLLQ $4, Y12, Y13; VPSLLQ $1, Y12, Y14; VPADDQ Y12, Y13, Y13; VPADDQ Y14, Y13, Y13; VPADDQ Y13, Y5, Y5; \
+	VPMULUDQ ·fe4xConsts+0(SB), Y12, Y13; VPADDQ Y13, Y5, Y5; \
 	VMOVDQU Y5, 0(dst);   VMOVDQU Y0, 32(dst); \
 	VMOVDQU Y6, 64(dst);  VMOVDQU Y1, 96(dst); \
 	VMOVDQU Y7, 128(dst); VMOVDQU Y2, 160(dst); \
@@ -221,13 +221,14 @@ scan_swap_loop:
 	VMOVDQU 256(ptr), Y9; VMOVDQU 288(ptr), Y4; \
 	CARRY_STORE(ptr)
 
-#define CADD_PRE(off, twoP, dstReg) \
+#define CADD_PRE(off, twoP) \
 	VMOVDQU off(DX), Y10; \
 	VMOVDQU off(SI), Y11; \
 	VPADDQ  Y11, Y10, Y15; \
 	VMOVDQU Y15, off(DI); \
-	VPADDQ  twoP, Y10, dstReg; \
-	VPSUBQ  Y11, dstReg, dstReg
+	VPADDQ  twoP, Y10, Y10; \
+	VPSUBQ  Y11, Y10, Y10; \
+	VMOVDQU Y10, off(R9)
 
 #define CADD_EH(off, twoP, dstReg) \
 	VMOVDQU off(SI), Y10; \
@@ -249,10 +250,10 @@ scan_swap_loop:
 // combAddAffine4x_sub performs one 4-lane parallel affine addition into (X,Y,Z,T):
 //   R8:  1760-byte scratch (0..479 mul, 480 tmpA, 800 tmpB, 1120 tmpC, 1440 tmpD)
 //   R11: pointer to [4]*Fe4x {X, Y, Z, T}
-//   R13, R14, R15: qYpX, qYmX, qT2d pointers
+//   R13, R14, R15: qYpX (carried), qYmX (carried), qT2d (<= 2p) pointers
 // Preserves BX, CX, R8, R10, R11, R12, R13, R14, R15.
 TEXT combAddAffine4x_sub<>(SB), NOSPLIT|NOFRAME, $0
-	// 1. tmpA = Y + X, tmpB = carry(Y - X + 2p)
+	// 1. tmpA = Y + X (< 2p, uncarried), tmpB = Y - X + 2p (< 3p, uncarried)
 	MOVQ 0(R11), SI
 	MOVQ 8(R11), DX
 	LEAQ 480(R8), DI
@@ -260,19 +261,19 @@ TEXT combAddAffine4x_sub<>(SB), NOSPLIT|NOFRAME, $0
 	VMOVDQU ·fe4xConsts+96(SB), Y12
 	VMOVDQU ·fe4xConsts+128(SB), Y13
 	VMOVDQU ·fe4xConsts+160(SB), Y14
-	CADD_PRE(0, Y12, Y5);   CADD_PRE(32, Y14, Y0)
-	CADD_PRE(64, Y13, Y6);  CADD_PRE(96, Y14, Y1)
-	CADD_PRE(128, Y13, Y7); CADD_PRE(160, Y14, Y2)
-	CADD_PRE(192, Y13, Y8); CADD_PRE(224, Y14, Y3)
-	CADD_PRE(256, Y13, Y9); CADD_PRE(288, Y14, Y4)
-	CARRY_STORE(R9)
+	CADD_PRE(0, Y12);   CADD_PRE(32, Y14)
+	CADD_PRE(64, Y13);  CADD_PRE(96, Y14)
+	CADD_PRE(128, Y13); CADD_PRE(160, Y14)
+	CADD_PRE(192, Y13); CADD_PRE(224, Y14)
+	CADD_PRE(256, Y13); CADD_PRE(288, Y14)
 
-	// 2. Round 1 (3 muls): PP, MM, TT2d
-	LEAQ 480(R8), SI; MOVQ R13, DX; LEAQ 480(R8), DI;  CALL ·feMul4x_sub(SB)
-	LEAQ 800(R8), SI; MOVQ R14, DX; LEAQ 800(R8), DI;  CALL ·feMul4x_sub(SB)
-	MOVQ 24(R11), SI; MOVQ R15, DX; LEAQ 1120(R8), DI; CALL ·feMul4x_sub(SB)
+	// 2. Round 1 (3 muls): put tightly-carried operand in SI, uncarried in DX.
+	//    PP = qYpX * tmpA, MM = qYmX * tmpB, TT2d = T * qT2d
+	MOVQ R13, SI;     LEAQ 480(R8), DX; LEAQ 480(R8), DI;  CALL ·feMul4x_sub(SB)
+	MOVQ R14, SI;     LEAQ 800(R8), DX; LEAQ 800(R8), DI;  CALL ·feMul4x_sub(SB)
+	MOVQ 24(R11), SI; MOVQ R15, DX;     LEAQ 1120(R8), DI; CALL ·feMul4x_sub(SB)
 
-	// 3. E = carry(PP - MM + 2p) -> tmpA, H = PP + MM -> tmpB
+	// 3. E = carry(PP - MM + 2p) -> tmpA, H = PP + MM (< 2p, uncarried) -> tmpB
 	LEAQ 480(R8), SI
 	LEAQ 800(R8), DX
 	VMOVDQU ·fe4xConsts+96(SB), Y12
@@ -285,7 +286,7 @@ TEXT combAddAffine4x_sub<>(SB), NOSPLIT|NOFRAME, $0
 	CADD_EH(256, Y13, Y9); CADD_EH(288, Y14, Y4)
 	CARRY_STORE(SI)
 
-	// 4. G = carry(2*Z + TT2d) -> tmpC, F = carry(2*Z - TT2d + 2p) -> tmpD
+	// 4. G = 2*Z + TT2d (< 3p, uncarried) -> tmpC, F = carry(2*Z - TT2d + 2p) -> tmpD
 	MOVQ 16(R11), SI
 	LEAQ 1120(R8), DX
 	LEAQ 1440(R8), DI
@@ -298,12 +299,11 @@ TEXT combAddAffine4x_sub<>(SB), NOSPLIT|NOFRAME, $0
 	CADD_GF(192, Y13, Y8); CADD_GF(224, Y14, Y3)
 	CADD_GF(256, Y13, Y9); CADD_GF(288, Y14, Y4)
 	CARRY_STORE(DI)
-	CARRY_MEM_PTR(DX)
 
-	// 5. Round 2 (4 muls): X=E*F, Y=H*G, Z=G*F, T=E*H
+	// 5. Round 2 (4 muls): X=E*F, Y=H*G (19*H_s < 2^32), Z=F*G (F carried in SI), T=E*H
 	LEAQ 480(R8), SI;  LEAQ 1440(R8), DX; MOVQ 0(R11), DI;  CALL ·feMul4x_sub(SB)
 	LEAQ 800(R8), SI;  LEAQ 1120(R8), DX; MOVQ 8(R11), DI;  CALL ·feMul4x_sub(SB)
-	LEAQ 1120(R8), SI; LEAQ 1440(R8), DX; MOVQ 16(R11), DI; CALL ·feMul4x_sub(SB)
+	LEAQ 1440(R8), SI; LEAQ 1120(R8), DX; MOVQ 16(R11), DI; CALL ·feMul4x_sub(SB)
 	LEAQ 480(R8), SI;  LEAQ 800(R8), DX;  MOVQ 24(R11), DI; CALL ·feMul4x_sub(SB)
 	RET
 
@@ -312,19 +312,20 @@ TEXT combAddAffine4x_sub<>(SB), NOSPLIT|NOFRAME, $0
 // per AVX2 lane) in a single fused assembly routine (7 feMul4x_sub calls).
 //
 // func combAddAffine4xAVX2(X, Y, Z, T, qYpX, qYmX, qT2d *Fe4x)
-TEXT ·combAddAffine4xAVX2(SB), $1776-56
+TEXT ·combAddAffine4xAVX2(SB), $1808-56
 	// MXCSR guard
-	MOVL    $0x00001fbf, 1760(SP)
-	STMXCSR 1760(SP)
-	MOVL    1760(SP), AX
-	ORL     $0x3f, 1760(SP)
-	CMPL    AX, 1760(SP)
+	MOVL    $0x00001fbf, 1792(SP)
+	STMXCSR 1792(SP)
+	MOVL    1792(SP), AX
+	ORL     $0x3f, 1792(SP)
+	CMPL    AX, 1792(SP)
 	JEQ     cadd_flagged
-	LDMXCSR 1760(SP)
+	LDMXCSR 1792(SP)
 	LFENCE
 cadd_flagged:
 
-	LEAQ 0(SP), R8
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
 	LEAQ X+0(FP), R11
 	MOVQ qYpX+32(FP), R13
 	MOVQ qYmX+40(FP), R14
@@ -334,40 +335,37 @@ cadd_flagged:
 	RET
 
 // GATHER10 gathers 4 affineEntry10 coordinates (at byte offset `off` from SI,DX,DI,AX)
-// into 10 [4]uint64 vectors at `dst` using fast AVX2 4x4 unpack-transpose.
+// into 10 [4]uint64 vectors at `dst` using 256-bit AVX2 4x4 in-lane transpose for
+// limbs 0..7 (halving loads and cutting 4 Port-5 shuffles per coordinate).
 #define GATHER10(off, dst) \
-	VMOVDQU     (off+0)(SI), X0; \
-	VMOVDQU     (off+0)(DX), X1; \
-	VMOVDQU     (off+0)(DI), X2; \
-	VMOVDQU     (off+0)(AX), X3; \
-	VPUNPCKLDQ  X1, X0, X4; \
-	VPUNPCKLDQ  X3, X2, X5; \
-	VPUNPCKLQDQ X5, X4, X6; VPMOVZXDQ X6, Y6; VMOVDQU Y6, 0(dst); \
-	VPUNPCKHQDQ X5, X4, X7; VPMOVZXDQ X7, Y7; VMOVDQU Y7, 32(dst); \
-	VPUNPCKHDQ  X1, X0, X4; \
-	VPUNPCKHDQ  X3, X2, X5; \
-	VPUNPCKLQDQ X5, X4, X6; VPMOVZXDQ X6, Y6; VMOVDQU Y6, 64(dst); \
-	VPUNPCKHQDQ X5, X4, X7; VPMOVZXDQ X7, Y7; VMOVDQU Y7, 96(dst); \
-	VMOVDQU     (off+16)(SI), X0; \
-	VMOVDQU     (off+16)(DX), X1; \
-	VMOVDQU     (off+16)(DI), X2; \
-	VMOVDQU     (off+16)(AX), X3; \
-	VPUNPCKLDQ  X1, X0, X4; \
-	VPUNPCKLDQ  X3, X2, X5; \
-	VPUNPCKLQDQ X5, X4, X6; VPMOVZXDQ X6, Y6; VMOVDQU Y6, 128(dst); \
-	VPUNPCKHQDQ X5, X4, X7; VPMOVZXDQ X7, Y7; VMOVDQU Y7, 160(dst); \
-	VPUNPCKHDQ  X1, X0, X4; \
-	VPUNPCKHDQ  X3, X2, X5; \
-	VPUNPCKLQDQ X5, X4, X6; VPMOVZXDQ X6, Y6; VMOVDQU Y6, 192(dst); \
-	VPUNPCKHQDQ X5, X4, X7; VPMOVZXDQ X7, Y7; VMOVDQU Y7, 224(dst); \
-	VMOVQ       (off+32)(SI), X0; \
-	VMOVQ       (off+32)(DX), X1; \
-	VMOVQ       (off+32)(DI), X2; \
-	VMOVQ       (off+32)(AX), X3; \
-	VPUNPCKLDQ  X1, X0, X4; \
-	VPUNPCKLDQ  X3, X2, X5; \
-	VPUNPCKLQDQ X5, X4, X6; VPMOVZXDQ X6, Y6; VMOVDQU Y6, 256(dst); \
-	VPUNPCKHQDQ X5, X4, X7; VPMOVZXDQ X7, Y7; VMOVDQU Y7, 288(dst)
+	VMOVDQU      (off+0)(SI), Y0; \
+	VMOVDQU      (off+0)(DX), Y1; \
+	VMOVDQU      (off+0)(DI), Y2; \
+	VMOVDQU      (off+0)(AX), Y3; \
+	VPUNPCKLDQ   Y1, Y0, Y4; \
+	VPUNPCKLDQ   Y3, Y2, Y5; \
+	VPUNPCKLQDQ  Y5, Y4, Y6; \
+	VPMOVZXDQ    X6, Y8; VMOVDQU Y8, 0(dst); \
+	VEXTRACTI128 $1, Y6, X8; VPMOVZXDQ X8, Y8; VMOVDQU Y8, 128(dst); \
+	VPUNPCKHQDQ  Y5, Y4, Y7; \
+	VPMOVZXDQ    X7, Y9; VMOVDQU Y9, 32(dst); \
+	VEXTRACTI128 $1, Y7, X9; VPMOVZXDQ X9, Y9; VMOVDQU Y9, 160(dst); \
+	VPUNPCKHDQ   Y1, Y0, Y4; \
+	VPUNPCKHDQ   Y3, Y2, Y5; \
+	VPUNPCKLQDQ  Y5, Y4, Y6; \
+	VPMOVZXDQ    X6, Y8; VMOVDQU Y8, 64(dst); \
+	VEXTRACTI128 $1, Y6, X8; VPMOVZXDQ X8, Y8; VMOVDQU Y8, 192(dst); \
+	VPUNPCKHQDQ  Y5, Y4, Y7; \
+	VPMOVZXDQ    X7, Y9; VMOVDQU Y9, 96(dst); \
+	VEXTRACTI128 $1, Y7, X9; VPMOVZXDQ X9, Y9; VMOVDQU Y9, 224(dst); \
+	VMOVQ        (off+32)(SI), X0; \
+	VMOVQ        (off+32)(DX), X1; \
+	VMOVQ        (off+32)(DI), X2; \
+	VMOVQ        (off+32)(AX), X3; \
+	VPUNPCKLDQ   X1, X0, X4; \
+	VPUNPCKLDQ   X3, X2, X5; \
+	VPUNPCKLQDQ  X5, X4, X6; VPMOVZXDQ X6, Y6; VMOVDQU Y6, 256(dst); \
+	VPUNPCKHQDQ  X5, X4, X7; VPMOVZXDQ X7, Y7; VMOVDQU Y7, 288(dst)
 
 // combAddAffineBatchAVX2 gathers and adds `count` groups of 4 affineEntry10
 // points into (X, Y, Z, T) in a single AVX2 call with zero intermediate VZEROUPPERs.
@@ -384,27 +382,28 @@ cadd_flagged:
 //   2400..2719(SP): 320-byte qT2d (R15)
 //
 // func combAddAffineBatchAVX2(X, Y, Z, T *Fe4x, ptrs *[4]*uint32, count int, accStride int)
-TEXT ·combAddAffineBatchAVX2(SB), $2720-56
+TEXT ·combAddAffineBatchAVX2(SB), $2752-56
 	MOVQ ptrs+32(FP), BX
 	MOVQ count+40(FP), CX
 	CMPQ CX, $0
 	JLE  cbatch_done
 
-	LEAQ 0(SP), R8
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
 	LEAQ X+0(FP), R11
-	LEAQ 1760(SP), R13
-	LEAQ 2080(SP), R14
-	LEAQ 2400(SP), R15
+	LEAQ 1760(R8), R13
+	LEAQ 2080(R8), R14
+	LEAQ 2400(R8), R15
 
 cbatch_loop:
-	// Gather 4 affineEntry10 entries (ypX at +0, ymX at +40, t2d at +80)
+	// Gather 4 cache-line-aligned 128-byte affineEntry10 entries (ypX +0, ymX +48, t2d +88)
 	MOVQ 0(BX), SI
 	MOVQ 8(BX), DX
 	MOVQ 16(BX), DI
 	MOVQ 24(BX), AX
 	GATHER10(0, R13)
-	GATHER10(40, R14)
-	GATHER10(80, R15)
+	GATHER10(48, R14)
+	GATHER10(88, R15)
 
 	CALL combAddAffine4x_sub<>(SB)
 
@@ -490,121 +489,138 @@ DATA signMaskTable<>+496(SB)/8, $0xffffffffffffffff
 DATA signMaskTable<>+504(SB)/8, $0xffffffffffffffff
 GLOBL signMaskTable<>(SB), RODATA|NOPTR, $512
 
-// extractSigned11BMI2 extracts 6 tables x 4 columns of signed 11-tooth indices
-// (0..1023) and 4-bit sign masks from an odd 256-bit scalar (w0..w3) using BMI2 PEXTQ.
+// extractSigned7PtrsBMI2 extracts 9 tables x 4 columns of signed 7-tooth entry
+// pointers directly into outPtrs (tblBase + m*8192 + idx*128) and 4-bit sign
+// masks into outSign from an odd 252-bit scalar (w0..w3 < 2^252) using 32-bit BMI2 PEXTL.
 //
-// func extractSigned11BMI2(w0, w1, w2, w3 uint64, outIdx *[6][4]uint16, outSign *[6]uint8)
-TEXT ·extractSigned11BMI2(SB), NOSPLIT, $0-48
+// func extractSigned7PtrsBMI2(w0, w1, w2, w3 uint64, tblBase *uint32, outPtrs *[9][4]*uint32, outSign *[9]uint8)
+TEXT ·extractSigned7PtrsBMI2(SB), NOSPLIT, $0-56
 	MOVQ w0+0(FP), R8
 	MOVQ w1+8(FP), R9
 	MOVQ w2+16(FP), R10
 	MOVQ w3+24(FP), R11
-	MOVQ outIdx+32(FP), DI
-	MOVQ outSign+40(FP), SI
+	MOVQ tblBase+32(FP), R14
+	MOVQ outPtrs+40(FP), DI
+	MOVQ outSign+48(FP), SI
 
-	// Shift right by 1: (b0,b1,b2,b3) = (w0..w3) >> 1
+	// Shift right by 1 and set bit 251: (b0,b1,b2,b3) = (w0..w3) >> 1 | (1 << 251)
 	SHRQ $1, R9, R8
 	SHRQ $1, R10, R9
 	SHRQ $1, R11, R10
-	SHRQ  $1, R11
+	SHRQ $1, R11
+	BTSQ $59, R11
 
-	MOVQ $0x0000011111111111, R15
+	MOVL $0x01111111, R15
 
-// Extract 4 columns from 44-bit chunk in CX into outIdx[m][0..3] and outSign[m].
-#define EXTRACT_CHUNK(m) \
-	XORQ  BX, BX; \
-	PEXTQ R15, CX, AX; \
-	MOVQ  AX, DX; SHRQ $10, DX; XORQ $1, DX; ANDQ $1, DX; \
-	ORQ   DX, BX; \
-	NEGQ  DX; XORQ DX, AX; ANDQ $0x3ff, AX; MOVW AX, (m*8+0)(DI); \
-	SHRQ  $1, CX; PEXTQ R15, CX, AX; \
-	MOVQ  AX, DX; SHRQ $10, DX; XORQ $1, DX; ANDQ $1, DX; \
-	SHLQ  $1, DX; ORQ DX, BX; SHRQ $1, DX; \
-	NEGQ  DX; XORQ DX, AX; ANDQ $0x3ff, AX; MOVW AX, (m*8+2)(DI); \
-	SHRQ  $1, CX; PEXTQ R15, CX, AX; \
-	MOVQ  AX, DX; SHRQ $10, DX; XORQ $1, DX; ANDQ $1, DX; \
-	SHLQ  $2, DX; ORQ DX, BX; SHRQ $2, DX; \
-	NEGQ  DX; XORQ DX, AX; ANDQ $0x3ff, AX; MOVW AX, (m*8+4)(DI); \
-	SHRQ  $1, CX; PEXTQ R15, CX, AX; \
-	MOVQ  AX, DX; SHRQ $10, DX; XORQ $1, DX; ANDQ $1, DX; \
-	SHLQ  $3, DX; ORQ DX, BX; SHRQ $3, DX; \
-	NEGQ  DX; XORQ DX, AX; ANDQ $0x3ff, AX; MOVW AX, (m*8+6)(DI); \
-	MOVB  BX, m(SI)
+// Extract 4 columns from 28-bit chunk in CX into outPtrs[m][0..3] and outSign[m].
+// Table m starts at R14 + m*8192 (64 entries * 128 bytes = 8192 bytes; SHLQ $7!).
+#define EXTRACT7_CHUNK(m) \
+	XORL  BX, BX; \
+	PEXTL R15, CX, AX; \
+	MOVL  AX, DX; SHRL $6, DX; XORL $1, DX; \
+	ORL   DX, BX; \
+	NEGQ  DX; XORQ DX, AX; ANDQ $0x3f, AX; \
+	SHLQ  $7, AX; ADDQ R14, AX; MOVQ AX, (m*32+0)(DI); \
+	SHRL  $1, CX; PEXTL R15, CX, AX; \
+	MOVL  AX, DX; SHRL $6, DX; XORL $1, DX; \
+	LEAL  (BX)(DX*2), BX; \
+	NEGQ  DX; XORQ DX, AX; ANDQ $0x3f, AX; \
+	SHLQ  $7, AX; ADDQ R14, AX; MOVQ AX, (m*32+8)(DI); \
+	SHRL  $1, CX; PEXTL R15, CX, AX; \
+	MOVL  AX, DX; SHRL $6, DX; XORL $1, DX; \
+	LEAL  (BX)(DX*4), BX; \
+	NEGQ  DX; XORQ DX, AX; ANDQ $0x3f, AX; \
+	SHLQ  $7, AX; ADDQ R14, AX; MOVQ AX, (m*32+16)(DI); \
+	SHRL  $1, CX; PEXTL R15, CX, AX; \
+	MOVL  AX, DX; SHRL $6, DX; XORL $1, DX; \
+	LEAL  (BX)(DX*8), BX; \
+	NEGQ  DX; XORQ DX, AX; ANDQ $0x3f, AX; \
+	SHLQ  $7, AX; ADDQ R14, AX; MOVQ AX, (m*32+24)(DI); \
+	MOVB  BX, m(SI); \
+	ADDQ  $8192, R14
 
-	// Chunk 0: bits 0..43 = b0
-	MOVQ R8, CX
-	EXTRACT_CHUNK(0)
-
-	// Chunk 1: bits 44..87 = (b0 >> 44) | (b1 << 20)
-	MOVQ R8, CX
-	SHRQ $44, R9, CX
-	EXTRACT_CHUNK(1)
-
-	// Chunk 2: bits 88..131 = (b1 >> 24) | (b2 << 40)
-	MOVQ R9, CX
-	SHRQ $24, R10, CX
-	EXTRACT_CHUNK(2)
-
-	// Chunk 3: bits 132..175 = b2 >> 4
-	MOVQ R10, CX
-	SHRQ $4, CX
-	EXTRACT_CHUNK(3)
-
-	// Chunk 4: bits 176..219 = (b2 >> 48) | (b3 << 16)
-	MOVQ R10, CX
-	SHRQ $48, R11, CX
-	EXTRACT_CHUNK(4)
-
-	// Chunk 5: bits 220..263 = (b3 >> 28) | (1 << 43)
-	MOVQ R11, CX
-	SHRQ $28, CX
-	BTSQ $43, CX
-	EXTRACT_CHUNK(5)
+	MOVL R8, CX;                       EXTRACT7_CHUNK(0)
+	MOVQ R8, CX;  SHRQ $28, CX;        EXTRACT7_CHUNK(1)
+	SHRQ $56, R9, R8;  MOVL R8, CX;    EXTRACT7_CHUNK(2)
+	MOVQ R9, CX;  SHRQ $20, CX;        EXTRACT7_CHUNK(3)
+	SHRQ $48, R10, R9; MOVL R9, CX;    EXTRACT7_CHUNK(4)
+	MOVQ R10, CX; SHRQ $12, CX;        EXTRACT7_CHUNK(5)
+	SHRQ $40, R11, R10; MOVL R10, CX;  EXTRACT7_CHUNK(6)
+	MOVQ R11, CX; SHRQ $4, CX;         EXTRACT7_CHUNK(7)
+	SHRQ $32, R11; MOVL R11, CX;       EXTRACT7_CHUNK(8)
 
 	RET
 
-// Helper macro: apply 4-bit sign mask in Y15 to gathered (qYpX=R13, qYmX=R14, qT2d=R15).
-#define APPLY_SIGN_LIMB(off, twoP) \
-	VMOVDQU off(R13), Y0; \
-	VMOVDQU off(R14), Y1; \
-	VPXOR   Y1, Y0, Y2; VPAND Y15, Y2, Y2; VPXOR Y2, Y0, Y0; VPXOR Y2, Y1, Y1; \
-	VMOVDQU Y0, off(R13); \
-	VMOVDQU Y1, off(R14); \
-	VMOVDQU off(R15), Y3; \
-	VMOVDQU twoP, Y4; VPSUBQ Y3, Y4, Y4; \
-	VPXOR   Y3, Y4, Y4; VPAND Y15, Y4, Y4; VPXOR Y4, Y3, Y3; \
-	VMOVDQU Y3, off(R15)
+// Conditional in-register negate for a pair of limbs (Y6 even, Y7 odd) using
+// Y15 = signMask, evenP = 2*p0 or 2*pe, Y14 = 2*po, storing to off(dst), (off+32)(dst).
+#define CNEG_STORE_PAIR(evenP, off, dst) \
+	VPSUBQ    Y6, evenP, Y8; VPBLENDVB Y15, Y8, Y6, Y6; VMOVDQU Y6, off(dst); \
+	VPSUBQ    Y7, Y14, Y9;   VPBLENDVB Y15, Y9, Y7, Y7; VMOVDQU Y7, (off+32)(dst)
 
 // Internal helper: gather4Signed_sub
-// Loads 4 affineEntry10 pointers from (BX) and 4-bit signMask from (R12) into
-// qYpX(R13), qYmX(R14), qT2d(R15), applying conditional negate and 1-pass carry on qT2d.
+// Loads 4 cache-line-aligned 128-byte affineEntry10 pointers from (BX) and
+// 4-bit signMask from (R12) into qYpX(R13), qYmX(R14), qT2d(R15):
+//   - Zero cache-line splits across all 36 gather loads (ypX +0, ymX +48, t2d +88).
+//   - Swaps YpX(+0) <-> YmX(+48) at pointer level (ZERO SIMD swap overhead!).
+//   - Fuses conditional 2p - T2d negation in registers via VPBLENDVB during T2d gather.
 TEXT gather4Signed_sub<>(SB), NOSPLIT|NOFRAME, $0
+	MOVBLZX (R12), R9
+	MOVQ    0(BX), SI
+	MOVQ    8(BX), DX
+	MOVQ    16(BX), DI
+	MOVQ    24(BX), AX
+
+	// 1. Gather T2d (+88) with 256-bit transpose + fused VPBLENDVB conditional negate (2p - T2d)
+	SHLQ    $5, R9
+	LEAQ    signMaskTable<>(SB), R10
+	VMOVDQU (R10)(R9*1), Y15
+	SHRQ    $5, R9
+	VMOVDQU ·fe4xConsts+96(SB), Y12   // 2*p0
+	VMOVDQU ·fe4xConsts+128(SB), Y13  // 2*pe
+	VMOVDQU ·fe4xConsts+160(SB), Y14  // 2*po
+
+#define CNEG_STORE_ONE(reg, twoP, off, dst) \
+	VPSUBQ reg, twoP, Y10; VPBLENDVB Y15, Y10, reg, reg; VMOVDQU reg, off(dst)
+
+	VMOVDQU      88(SI), Y0; VMOVDQU 88(DX), Y1; VMOVDQU 88(DI), Y2; VMOVDQU 88(AX), Y3
+	VPUNPCKLDQ   Y1, Y0, Y4; VPUNPCKLDQ Y3, Y2, Y5
+	VPUNPCKLQDQ  Y5, Y4, Y6
+	VPMOVZXDQ    X6, Y8;  CNEG_STORE_ONE(Y8, Y12, 0, R15)
+	VEXTRACTI128 $1, Y6, X9; VPMOVZXDQ X9, Y9; CNEG_STORE_ONE(Y9, Y13, 128, R15)
+	VPUNPCKHQDQ  Y5, Y4, Y7
+	VPMOVZXDQ    X7, Y8;  CNEG_STORE_ONE(Y8, Y14, 32, R15)
+	VEXTRACTI128 $1, Y7, X9; VPMOVZXDQ X9, Y9; CNEG_STORE_ONE(Y9, Y14, 160, R15)
+	VPUNPCKHDQ   Y1, Y0, Y4; VPUNPCKHDQ Y3, Y2, Y5
+	VPUNPCKLQDQ  Y5, Y4, Y6
+	VPMOVZXDQ    X6, Y8;  CNEG_STORE_ONE(Y8, Y13, 64, R15)
+	VEXTRACTI128 $1, Y6, X9; VPMOVZXDQ X9, Y9; CNEG_STORE_ONE(Y9, Y13, 192, R15)
+	VPUNPCKHQDQ  Y5, Y4, Y7
+	VPMOVZXDQ    X7, Y8;  CNEG_STORE_ONE(Y8, Y14, 96, R15)
+	VEXTRACTI128 $1, Y7, X9; VPMOVZXDQ X9, Y9; CNEG_STORE_ONE(Y9, Y14, 224, R15)
+
+	VMOVQ        120(SI), X0; VMOVQ 120(DX), X1; VMOVQ 120(DI), X2; VMOVQ 120(AX), X3
+	VPUNPCKLDQ   X1, X0, X4; VPUNPCKLDQ X3, X2, X5
+	VPUNPCKLQDQ  X5, X4, X6; VPMOVZXDQ X6, Y6
+	VPUNPCKHQDQ  X5, X4, X7; VPMOVZXDQ X7, Y7
+	CNEG_STORE_PAIR(Y13, 256, R15)
+
+	// 2. Gather qYpX (lane l uses +48 if sign_l == 1, else +0)
+	LEAQ 48(SI), R10; TESTQ $1, R9; CMOVQNE R10, SI
+	LEAQ 48(DX), R10; TESTQ $2, R9; CMOVQNE R10, DX
+	LEAQ 48(DI), R10; TESTQ $4, R9; CMOVQNE R10, DI
+	LEAQ 48(AX), R10; TESTQ $8, R9; CMOVQNE R10, AX
+	GATHER10(0, R13)
+
+	// 3. Gather qYmX (lane l uses +48 if sign_l == 0, else +0)
 	MOVQ 0(BX), SI
 	MOVQ 8(BX), DX
 	MOVQ 16(BX), DI
 	MOVQ 24(BX), AX
-	GATHER10(0, R13)
-	GATHER10(40, R14)
-	GATHER10(80, R15)
-
-	MOVBLZX (R12), AX
-	TESTQ   AX, AX
-	JZ      g4s_done
-	SHLQ    $5, AX
-	LEAQ    signMaskTable<>(SB), SI
-	VMOVDQU (SI)(AX*1), Y15
-
-	APPLY_SIGN_LIMB(0,   ·fe4xConsts+96(SB))
-	APPLY_SIGN_LIMB(32,  ·fe4xConsts+160(SB))
-	APPLY_SIGN_LIMB(64,  ·fe4xConsts+128(SB))
-	APPLY_SIGN_LIMB(96,  ·fe4xConsts+160(SB))
-	APPLY_SIGN_LIMB(128, ·fe4xConsts+128(SB))
-	APPLY_SIGN_LIMB(160, ·fe4xConsts+160(SB))
-	APPLY_SIGN_LIMB(192, ·fe4xConsts+128(SB))
-	APPLY_SIGN_LIMB(224, ·fe4xConsts+160(SB))
-	APPLY_SIGN_LIMB(256, ·fe4xConsts+128(SB))
-	APPLY_SIGN_LIMB(288, ·fe4xConsts+160(SB))
-g4s_done:
+	LEAQ 48(SI), R10; TESTQ $1, R9; CMOVQEQ R10, SI
+	LEAQ 48(DX), R10; TESTQ $2, R9; CMOVQEQ R10, DX
+	LEAQ 48(DI), R10; TESTQ $4, R9; CMOVQEQ R10, DI
+	LEAQ 48(AX), R10; TESTQ $8, R9; CMOVQEQ R10, AX
+	GATHER10(0, R14)
 	RET
 
 // evalSignedPubCombAVX2 performs end-to-end signed 4-column public comb evaluation
@@ -629,60 +645,67 @@ g4s_done:
 //   3680..3999(SP): 320-byte T
 //
 // func evalSignedPubCombAVX2(out *Fe4x, ptrs *[4]*uint32, signs *uint8, count int, d2Four, fourFour, mult4, fixup *Fe4x, mode int)
-TEXT ·evalSignedPubCombAVX2(SB), $4032-72
+TEXT ·evalSignedPubCombAVX2(SB), $4064-72
 	MOVQ ptrs+8(FP), BX
 	MOVQ signs+16(FP), R12
 	MOVQ count+24(FP), CX
-	LEAQ 0(SP), R8
-	LEAQ 1760(SP), R13
-	LEAQ 2080(SP), R14
-	LEAQ 2400(SP), R15
-	LEAQ 2720(SP), AX; MOVQ AX, 4000(SP)
-	LEAQ 3040(SP), AX; MOVQ AX, 4008(SP)
-	LEAQ 3360(SP), AX; MOVQ AX, 4016(SP)
-	LEAQ 3680(SP), AX; MOVQ AX, 4024(SP)
-	LEAQ 4000(SP), R11
+	LEAQ 31(SP), R8
+	ANDQ $-32, R8
+	LEAQ 1760(R8), R13
+	LEAQ 2080(R8), R14
+	LEAQ 2400(R8), R15
+	LEAQ 2720(R8), AX; MOVQ AX, 4000(R8)
+	LEAQ 3040(R8), AX; MOVQ AX, 4008(R8)
+	LEAQ 3360(R8), AX; MOVQ AX, 4016(R8)
+	LEAQ 3680(R8), AX; MOVQ AX, 4024(R8)
+	LEAQ 4000(R8), R11
 
 	// 1. Gather group 0 and initialize X=2*(YpX-YmX), Y=2*(YpX+YmX), Z=4, T=(YpX-YmX)*(YpX+YmX).
 	CALL gather4Signed_sub<>(SB)
 
-	LEAQ 480(SP), SI    // dx -> tmpA
-	LEAQ 800(SP), DX    // dy -> tmpB
-	LEAQ 2720(SP), DI   // X
-	LEAQ 3040(SP), R9   // Y
+	LEAQ 480(R8), SI    // dx -> tmpA
+	LEAQ 800(R8), DX    // dy -> tmpB
+	LEAQ 2720(R8), DI   // X
+	LEAQ 3040(R8), R9   // Y
+
+	// dx = carry(qYpX + 2p - qYmX) -> SI; X = carry(2*dx) -> DI (all in registers!)
 	VMOVDQU ·fe4xConsts+96(SB), Y12
 	VMOVDQU ·fe4xConsts+128(SB), Y13
 	VMOVDQU ·fe4xConsts+160(SB), Y14
+	VMOVDQU 0(R13), Y5;   VPADDQ Y12, Y5, Y5; VPSUBQ 0(R14), Y5, Y5
+	VMOVDQU 32(R13), Y0;  VPADDQ Y14, Y0, Y0; VPSUBQ 32(R14), Y0, Y0
+	VMOVDQU 64(R13), Y6;  VPADDQ Y13, Y6, Y6; VPSUBQ 64(R14), Y6, Y6
+	VMOVDQU 96(R13), Y1;  VPADDQ Y14, Y1, Y1; VPSUBQ 96(R14), Y1, Y1
+	VMOVDQU 128(R13), Y7; VPADDQ Y13, Y7, Y7; VPSUBQ 128(R14), Y7, Y7
+	VMOVDQU 160(R13), Y2; VPADDQ Y14, Y2, Y2; VPSUBQ 160(R14), Y2, Y2
+	VMOVDQU 192(R13), Y8; VPADDQ Y13, Y8, Y8; VPSUBQ 192(R14), Y8, Y8
+	VMOVDQU 224(R13), Y3; VPADDQ Y14, Y3, Y3; VPSUBQ 224(R14), Y3, Y3
+	VMOVDQU 256(R13), Y9; VPADDQ Y13, Y9, Y9; VPSUBQ 256(R14), Y9, Y9
+	VMOVDQU 288(R13), Y4; VPADDQ Y14, Y4, Y4; VPSUBQ 288(R14), Y4, Y4
+	CARRY_STORE(SI)
+	VPADDQ Y5, Y5, Y5; VPADDQ Y0, Y0, Y0; VPADDQ Y6, Y6, Y6; VPADDQ Y1, Y1, Y1; VPADDQ Y7, Y7, Y7
+	VPADDQ Y2, Y2, Y2; VPADDQ Y8, Y8, Y8; VPADDQ Y3, Y3, Y3; VPADDQ Y9, Y9, Y9; VPADDQ Y4, Y4, Y4
+	CARRY_STORE(DI)
 
-#define INIT0_LIMB(off, twoP) \
-	VMOVDQU off(R13), Y0; \
-	VMOVDQU off(R14), Y1; \
-	VPADDQ  twoP, Y0, Y2; VPSUBQ Y1, Y2, Y2; \
-	VMOVDQU Y2, off(SI); \
-	VPADDQ  Y2, Y2, Y3; VMOVDQU Y3, off(DI); \
-	VPADDQ  Y1, Y0, Y4; \
-	VMOVDQU Y4, off(DX); \
-	VPADDQ  Y4, Y4, Y5; VMOVDQU Y5, off(R9)
-
-	INIT0_LIMB(0,   Y12)
-	INIT0_LIMB(32,  Y14)
-	INIT0_LIMB(64,  Y13)
-	INIT0_LIMB(96,  Y14)
-	INIT0_LIMB(128, Y13)
-	INIT0_LIMB(160, Y14)
-	INIT0_LIMB(192, Y13)
-	INIT0_LIMB(224, Y14)
-	INIT0_LIMB(256, Y13)
-	INIT0_LIMB(288, Y14)
-
-	CARRY_MEM_PTR(SI)
-	CARRY_MEM_PTR(DX)
-	CARRY_MEM_PTR(DI)
-	CARRY_MEM_PTR(R9)
+	// dy = carry(qYpX + qYmX) -> DX; Y = carry(2*dy) -> R9 (all in registers!)
+	VMOVDQU 0(R13), Y5;   VPADDQ 0(R14), Y5, Y5
+	VMOVDQU 32(R13), Y0;  VPADDQ 32(R14), Y0, Y0
+	VMOVDQU 64(R13), Y6;  VPADDQ 64(R14), Y6, Y6
+	VMOVDQU 96(R13), Y1;  VPADDQ 96(R14), Y1, Y1
+	VMOVDQU 128(R13), Y7; VPADDQ 128(R14), Y7, Y7
+	VMOVDQU 160(R13), Y2; VPADDQ 160(R14), Y2, Y2
+	VMOVDQU 192(R13), Y8; VPADDQ 192(R14), Y8, Y8
+	VMOVDQU 224(R13), Y3; VPADDQ 224(R14), Y3, Y3
+	VMOVDQU 256(R13), Y9; VPADDQ 256(R14), Y9, Y9
+	VMOVDQU 288(R13), Y4; VPADDQ 288(R14), Y4, Y4
+	CARRY_STORE(DX)
+	VPADDQ Y5, Y5, Y5; VPADDQ Y0, Y0, Y0; VPADDQ Y6, Y6, Y6; VPADDQ Y1, Y1, Y1; VPADDQ Y7, Y7, Y7
+	VPADDQ Y2, Y2, Y2; VPADDQ Y8, Y8, Y8; VPADDQ Y3, Y3, Y3; VPADDQ Y9, Y9, Y9; VPADDQ Y4, Y4, Y4
+	CARRY_STORE(R9)
 
 	// Z = fourFour
 	MOVQ fourFour+40(FP), AX
-	LEAQ 3360(SP), R10
+	LEAQ 3360(R8), R10
 	VMOVDQU 0(AX), Y0;   VMOVDQU Y0, 0(R10)
 	VMOVDQU 32(AX), Y1;  VMOVDQU Y1, 32(R10)
 	VMOVDQU 64(AX), Y2;  VMOVDQU Y2, 64(R10)
@@ -695,9 +718,9 @@ TEXT ·evalSignedPubCombAVX2(SB), $4032-72
 	VMOVDQU 288(AX), Y9; VMOVDQU Y9, 288(R10)
 
 	// T = dx * dy
-	LEAQ 480(SP), SI
-	LEAQ 800(SP), DX
-	LEAQ 3680(SP), DI
+	LEAQ 480(R8), SI
+	LEAQ 800(R8), DX
+	LEAQ 3680(R8), DI
 	CALL ·feMul4x_sub(SB)
 
 	DECQ CX
@@ -714,44 +737,61 @@ espc_loop:
 	JNE  espc_loop
 
 espc_after_loop:
-	// Build projCached4x coordinates across all 4 lanes:
+	// Build projCached4x coordinates across all 4 lanes (fused in-register carry):
 	//   qYpX (R13) = carry(Y + X)
 	//   qYmX (R14) = carry(Y + 2p - X)
 	//   qT2d (R15) = carry(2 * Z)   [temporarily holds cZ2!]
 	//   tmpD       = T * d2Four     [holds cT2d!]
-	LEAQ 2720(SP), SI   // X
-	LEAQ 3040(SP), DX   // Y
-	LEAQ 3360(SP), DI   // Z
+	LEAQ 2720(R8), SI   // X
+	LEAQ 3040(R8), DX   // Y
+	LEAQ 3360(R8), DI   // Z
+
+	// cYpX = carry(Y + X) -> R13
+	VMOVDQU 0(DX), Y5;   VPADDQ 0(SI), Y5, Y5
+	VMOVDQU 32(DX), Y0;  VPADDQ 32(SI), Y0, Y0
+	VMOVDQU 64(DX), Y6;  VPADDQ 64(SI), Y6, Y6
+	VMOVDQU 96(DX), Y1;  VPADDQ 96(SI), Y1, Y1
+	VMOVDQU 128(DX), Y7; VPADDQ 128(SI), Y7, Y7
+	VMOVDQU 160(DX), Y2; VPADDQ 160(SI), Y2, Y2
+	VMOVDQU 192(DX), Y8; VPADDQ 192(SI), Y8, Y8
+	VMOVDQU 224(DX), Y3; VPADDQ 224(SI), Y3, Y3
+	VMOVDQU 256(DX), Y9; VPADDQ 256(SI), Y9, Y9
+	VMOVDQU 288(DX), Y4; VPADDQ 288(SI), Y4, Y4
+	CARRY_STORE(R13)
+
+	// cYmX = carry(Y + 2p - X) -> R14
 	VMOVDQU ·fe4xConsts+96(SB), Y12
 	VMOVDQU ·fe4xConsts+128(SB), Y13
 	VMOVDQU ·fe4xConsts+160(SB), Y14
+	VMOVDQU 0(DX), Y5;   VPADDQ Y12, Y5, Y5; VPSUBQ 0(SI), Y5, Y5
+	VMOVDQU 32(DX), Y0;  VPADDQ Y14, Y0, Y0; VPSUBQ 32(SI), Y0, Y0
+	VMOVDQU 64(DX), Y6;  VPADDQ Y13, Y6, Y6; VPSUBQ 64(SI), Y6, Y6
+	VMOVDQU 96(DX), Y1;  VPADDQ Y14, Y1, Y1; VPSUBQ 96(SI), Y1, Y1
+	VMOVDQU 128(DX), Y7; VPADDQ Y13, Y7, Y7; VPSUBQ 128(SI), Y7, Y7
+	VMOVDQU 160(DX), Y2; VPADDQ Y14, Y2, Y2; VPSUBQ 160(SI), Y2, Y2
+	VMOVDQU 192(DX), Y8; VPADDQ Y13, Y8, Y8; VPSUBQ 192(SI), Y8, Y8
+	VMOVDQU 224(DX), Y3; VPADDQ Y14, Y3, Y3; VPSUBQ 224(SI), Y3, Y3
+	VMOVDQU 256(DX), Y9; VPADDQ Y13, Y9, Y9; VPSUBQ 256(SI), Y9, Y9
+	VMOVDQU 288(DX), Y4; VPADDQ Y14, Y4, Y4; VPSUBQ 288(SI), Y4, Y4
+	CARRY_STORE(R14)
 
-#define POST_LIMB(off, twoP) \
-	VMOVDQU off(DX), Y0; \
-	VMOVDQU off(SI), Y1; \
-	VPADDQ  Y1, Y0, Y2; VMOVDQU Y2, off(R13); \
-	VPADDQ  twoP, Y0, Y3; VPSUBQ Y1, Y3, Y3; VMOVDQU Y3, off(R14); \
-	VMOVDQU off(DI), Y4; VPADDQ Y4, Y4, Y4; VMOVDQU Y4, off(R15)
+	// cZ2 = carry(2 * Z) -> R15
+	VMOVDQU 0(DI), Y5;   VPADDQ Y5, Y5, Y5
+	VMOVDQU 32(DI), Y0;  VPADDQ Y0, Y0, Y0
+	VMOVDQU 64(DI), Y6;  VPADDQ Y6, Y6, Y6
+	VMOVDQU 96(DI), Y1;  VPADDQ Y1, Y1, Y1
+	VMOVDQU 128(DI), Y7; VPADDQ Y7, Y7, Y7
+	VMOVDQU 160(DI), Y2; VPADDQ Y2, Y2, Y2
+	VMOVDQU 192(DI), Y8; VPADDQ Y8, Y8, Y8
+	VMOVDQU 224(DI), Y3; VPADDQ Y3, Y3, Y3
+	VMOVDQU 256(DI), Y9; VPADDQ Y9, Y9, Y9
+	VMOVDQU 288(DI), Y4; VPADDQ Y4, Y4, Y4
+	CARRY_STORE(R15)
 
-	POST_LIMB(0,   Y12)
-	POST_LIMB(32,  Y14)
-	POST_LIMB(64,  Y13)
-	POST_LIMB(96,  Y14)
-	POST_LIMB(128, Y13)
-	POST_LIMB(160, Y14)
-	POST_LIMB(192, Y13)
-	POST_LIMB(224, Y14)
-	POST_LIMB(256, Y13)
-	POST_LIMB(288, Y14)
-
-	CARRY_MEM_PTR(R13)
-	CARRY_MEM_PTR(R14)
-	CARRY_MEM_PTR(R15)
-
-	// tmpD (1440(SP)) = T * d2Four
-	LEAQ 3680(SP), SI
+	// tmpD (1440(R8)) = T * d2Four
+	LEAQ 3680(R8), SI
 	MOVQ d2Four+32(FP), DX
-	LEAQ 1440(SP), DI
+	LEAQ 1440(R8), DI
 	CALL ·feMul4x_sub(SB)
 
 	// Branch on mode (0 = EvalColumns, 1 = DoublePublicCombMult)
@@ -759,12 +799,12 @@ espc_after_loop:
 	TESTQ AX, AX
 	JNZ  espc_mode1
 
-	// --- mode == 0: transpose (cYpX=R13, cYmX=R14, cZ2=R15, cT2d=1440(SP)) -> out[0..3] ---
+	// --- mode == 0: transpose (cYpX=R13, cYmX=R14, cZ2=R15, cT2d=1440(R8)) -> out[0..3] ---
 	MOVQ out+0(FP), AX         // C0
 	LEAQ 320(AX), BX           // C1
 	LEAQ 640(AX), CX           // C2
 	LEAQ 960(AX), DX           // C3
-	LEAQ 1440(SP), SI          // cT2d
+	LEAQ 1440(R8), SI          // cT2d
 
 #define TRANSPOSE4_LIMB(off) \
 	VMOVDQU     off(R13), Y0; \
@@ -788,11 +828,11 @@ espc_after_loop:
 	TESTQ DX, DX
 	JZ   espc_done
 
-	LEAQ 2720(SP), SI   // X
-	LEAQ 3040(SP), R9   // Y
-	LEAQ 3360(SP), R10  // Z
-	LEAQ 3680(SP), R11  // T
-	LEAQ 1760(SP), DI   // C0_ext (reuses dead qYpX slot!)
+	LEAQ 2720(R8), SI   // X
+	LEAQ 3040(R8), R9   // Y
+	LEAQ 3360(R8), R10  // Z
+	LEAQ 3680(R8), R11  // T
+	LEAQ 1760(R8), DI   // C0_ext (reuses dead qYpX slot!)
 
 #define EXTRACT_LANE0(off) \
 	VMOVDQU     off(SI),  Y0; \
@@ -807,14 +847,14 @@ espc_after_loop:
 	EXTRACT_LANE0(0);   EXTRACT_LANE0(32);  EXTRACT_LANE0(64);  EXTRACT_LANE0(96);  EXTRACT_LANE0(128)
 	EXTRACT_LANE0(160); EXTRACT_LANE0(192); EXTRACT_LANE0(224); EXTRACT_LANE0(256); EXTRACT_LANE0(288)
 
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
-	LEAQ 1760(SP), SI
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
+	LEAQ 1760(R8), SI
 	MOVQ fixup+56(FP), DX
-	LEAQ 1760(SP), DI
+	LEAQ 1760(R8), DI
 	CALL ·pointAdd4x_sub(SB)
 
-	LEAQ 1760(SP), SI
+	LEAQ 1760(R8), SI
 	MOVQ mult4+48(FP), DX
 	MOVQ out+0(FP), DI
 	CALL ·pointToProjCached4x_sub(SB)
@@ -822,12 +862,13 @@ espc_after_loop:
 
 espc_mode1:
 	// --- mode == 1: DoublePublicCombMult ---
-	// First extract R = lane 3 of (X,Y,Z,T) into out(FP), freeing 2720..3999(SP)!
-	MOVQ out+0(FP), R11        // R (Extended!)
-	LEAQ 2720(SP), SI          // X
-	LEAQ 3040(SP), R9          // Y
-	LEAQ 3360(SP), R10         // Z
-	LEAQ 3680(SP), DX          // T
+	// First extract R = lane 3 of (X,Y,Z,T) into 3680(R8) (32-byte aligned!),
+	// then transpose C0, C1, C2 into freed 2720(R8), 3040(R8), 3360(R8).
+	LEAQ 3680(R8), R11         // R (Extended, 32-byte aligned!)
+	LEAQ 2720(R8), SI          // X
+	LEAQ 3040(R8), R9          // Y
+	LEAQ 3360(R8), R10         // Z
+	LEAQ 3680(R8), DX          // T
 
 #define EXTRACT_LANE3(off) \
 	VMOVDQU     off(SI),  Y0; \
@@ -842,11 +883,11 @@ espc_mode1:
 	EXTRACT_LANE3(0);   EXTRACT_LANE3(32);  EXTRACT_LANE3(64);  EXTRACT_LANE3(96);  EXTRACT_LANE3(128)
 	EXTRACT_LANE3(160); EXTRACT_LANE3(192); EXTRACT_LANE3(224); EXTRACT_LANE3(256); EXTRACT_LANE3(288)
 
-	// Transpose C0, C1, C2 into freed 2720(SP), 3040(SP), 3360(SP) (zero 4K-aliasing!).
-	LEAQ 2720(SP), AX          // C0
-	LEAQ 3040(SP), BX          // C1
-	LEAQ 3360(SP), CX          // C2
-	LEAQ 1440(SP), SI          // cT2d
+	// Transpose C0, C1, C2 into freed 2720(R8), 3040(R8), 3360(R8) (zero 4K-aliasing!).
+	LEAQ 2720(R8), AX          // C0
+	LEAQ 3040(R8), BX          // C1
+	LEAQ 3360(R8), CX          // C2
+	LEAQ 1440(R8), SI          // cT2d
 
 #define TRANSPOSE_M1_LIMB(off) \
 	VMOVDQU     off(R13), Y0; \
@@ -865,22 +906,26 @@ espc_mode1:
 	TRANSPOSE_M1_LIMB(160); TRANSPOSE_M1_LIMB(192); TRANSPOSE_M1_LIMB(224); TRANSPOSE_M1_LIMB(256); TRANSPOSE_M1_LIMB(288)
 
 	// R = 8*C3 + 4*C2 + 2*C1 + C0 (+ fixup)
-	LEAQ 480(SP), R9
-	LEAQ 800(SP), R10
+	LEAQ 480(R8), R9
+	LEAQ 800(R8), R10
 
 	CALL ·pointDouble4x_sub(SB)
-	MOVQ R11, SI; LEAQ 3360(SP), DX; MOVQ R11, DI; CALL ·pointAdd4x_sub(SB)
+	MOVQ R11, SI; LEAQ 3360(R8), DX; MOVQ R11, DI; CALL ·pointAdd4x_sub(SB)
 	CALL ·pointDouble4x_sub(SB)
-	MOVQ R11, SI; LEAQ 3040(SP), DX; MOVQ R11, DI; CALL ·pointAdd4x_sub(SB)
+	MOVQ R11, SI; LEAQ 3040(R8), DX; MOVQ R11, DI; CALL ·pointAdd4x_sub(SB)
 	CALL ·pointDouble4x_sub(SB)
-	MOVQ R11, SI; LEAQ 2720(SP), DX; MOVQ R11, DI; CALL ·pointAdd4x_sub(SB)
 
-	MOVQ fixup+56(FP), DX
-	TESTQ DX, DX
-	JZ   espc_done
-	MOVQ R11, SI
-	MOVQ R11, DI
-	CALL ·pointAdd4x_sub(SB)
+	MOVQ fixup+56(FP), AX
+	TESTQ AX, AX
+	JNZ  espc_mode1_fixup
+
+	// Common path (fixup == nil): write final R + C0 directly to out+0(FP), skipping 320B copy!
+	MOVQ R11, SI; LEAQ 2720(R8), DX; MOVQ out+0(FP), DI; CALL ·pointAdd4x_sub(SB)
+	JMP  espc_done
+
+espc_mode1_fixup:
+	MOVQ R11, SI; LEAQ 2720(R8), DX; MOVQ R11, DI; CALL ·pointAdd4x_sub(SB)
+	MOVQ R11, SI; MOVQ fixup+56(FP), DX; MOVQ out+0(FP), DI; CALL ·pointAdd4x_sub(SB)
 
 espc_done:
 	VZEROUPPER
